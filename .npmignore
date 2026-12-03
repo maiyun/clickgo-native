@@ -16,5 +16,5 @@ package-lock.json
 
 /dist/test/**
 
-/dist/abox/test/**
+/dist/abox/
 **/AGENTS.md

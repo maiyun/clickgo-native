@@ -42,8 +42,6 @@
     "dist/pre.js",
     "dist/lib/**/*.js",
     "dist/lib/**/*.d.ts",
-    "dist/abox/**/*.js",
-    "dist/abox/**/*.d.ts",
     "dist/icon.png",
     "doc/README.sc.md",
     "doc/mcp.md",
