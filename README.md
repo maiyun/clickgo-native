@@ -63,6 +63,7 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
         "system.*",
         "storage.app",
         "db.app",
+        "update.*",
         {
             "allow": "fs.*",
             "scope": {
@@ -72,6 +73,10 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
         }
     ],
     "pregrant": "all",
+    "update": {
+        "enabled": false,
+        "endpoint": "https://github.com/OWNER/REPO/releases/latest/download/latest.json"
+    },
     "build": {
         "outDir": "release",
         "icon": "./icon.png",
@@ -138,6 +143,33 @@ Then run or package with `clickgo --run .` / `clickgo --native .` (or `cargo run
 - **Local IO & Data**: Async file operations, chunked read/write, BLAKE3/SHA-256 streaming hashes, debounced directory watching, app-isolated JSON storage, OS keyring secrets, and bundled SQLite.
 - **Networking**: CORS-free HTTP requests, streaming file uploads/downloads with progress and cancellation, WebSockets with custom headers, and TCP clients/listeners.
 - **Local MCP & Updates**: Built-in loopback Streamable HTTP MCP server for AI agents and SHA-256 verified software updates.
+
+## Software Updates & `.cga` Hot Updates
+
+Set `update.enabled: true` and point `update.endpoint` to an HTTPS `latest.json` hosted on GitHub Releases (`https://github.com/<owner>/<repo>/releases/latest/download/latest.json`) or a CDN (`{platform}` and `{arch}` placeholders are also supported):
+
+```json
+{
+    "version": "1.1.0",
+    "notes": "Release notes",
+    "platforms": {
+        "win-x64":     { "url": "https://.../app-1.1.0-win-x64-setup.exe", "sha256": "<64-hex>" },
+        "win-arm64":   { "url": "https://.../app-1.1.0-win-arm64-setup.exe", "sha256": "<64-hex>" },
+        "mac-arm64":   { "url": "https://.../app-1.1.0-mac-arm64.dmg", "sha256": "<64-hex>" },
+        "mac-x64":     { "url": "https://.../app-1.1.0-mac-x64.dmg", "sha256": "<64-hex>" },
+        "linux-x64":   { "url": "https://.../app_1.1.0_amd64.deb", "sha256": "<64-hex>" },
+        "linux-arm64": { "url": "https://.../app_1.1.0_arm64.deb", "sha256": "<64-hex>" }
+    },
+    "cga": {
+        "version": "1.1.1",
+        "url": "https://.../app.cga",
+        "sha256": "<64-hex>"
+    }
+}
+```
+
+- When `version` is newer than the installed desktop app, `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` downloads and verifies the matching platform installer and launches it.
+- When only `cga.version` is newer, the host downloads and verifies the `.cga` bundle into the user data directory and reloads the app without reinstalling or modifying the installation directory.
 
 ## Running the Example
 

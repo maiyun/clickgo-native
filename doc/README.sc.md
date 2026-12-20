@@ -63,6 +63,7 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
         "system.*",
         "storage.app",
         "db.app",
+        "update.*",
         {
             "allow": "fs.*",
             "scope": {
@@ -72,6 +73,10 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
         }
     ],
     "pregrant": "all",
+    "update": {
+        "enabled": false,
+        "endpoint": "https://github.com/OWNER/REPO/releases/latest/download/latest.json"
+    },
     "build": {
         "outDir": "release",
         "icon": "./icon.png",
@@ -138,6 +143,33 @@ fn main() {
 - **本地文件与数据**：异步文件读写与分片传输、BLAKE3/SHA-256 流式校验、防抖目录监听、按应用隔离的 JSON 存储、系统密钥链与内置 SQLite。
 - **网络能力**：无跨域限制的 HTTP 请求、带进度与取消的流式上传下载、支持自定义请求头的 WebSocket 以及原生 TCP 客户端/监听。
 - **本地 MCP 与更新**：内置本机 Streamable HTTP MCP 服务供 AI 客户端调用，支持带 SHA-256 校验的应用更新。
+
+## 应用更新与 `.cga` 热更新
+
+在 `manifest.json` 中开启 `update.enabled: true`，将 `update.endpoint` 指向托管在 GitHub Releases（`https://github.com/<owner>/<repo>/releases/latest/download/latest.json`）或 CDN 的 HTTPS 清单（`endpoint` 也支持 `{platform}` / `{arch}` 占位符）：
+
+```json
+{
+    "version": "1.1.0",
+    "notes": "更新说明",
+    "platforms": {
+        "win-x64":     { "url": "https://.../app-1.1.0-win-x64-setup.exe", "sha256": "<64位小写SHA256>" },
+        "win-arm64":   { "url": "https://.../app-1.1.0-win-arm64-setup.exe", "sha256": "<64位小写SHA256>" },
+        "mac-arm64":   { "url": "https://.../app-1.1.0-mac-arm64.dmg", "sha256": "<64位小写SHA256>" },
+        "mac-x64":     { "url": "https://.../app-1.1.0-mac-x64.dmg", "sha256": "<64位小写SHA256>" },
+        "linux-x64":   { "url": "https://.../app_1.1.0_amd64.deb", "sha256": "<64位小写SHA256>" },
+        "linux-arm64": { "url": "https://.../app_1.1.0_arm64.deb", "sha256": "<64位小写SHA256>" }
+    },
+    "cga": {
+        "version": "1.1.1",
+        "url": "https://.../app.cga",
+        "sha256": "<64位小写SHA256>"
+    }
+}
+```
+
+- 当整包 `version` 高于当前软件版本时，前端调用 `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` 会自动匹配本机平台下载、校验 SHA-256 并拉起安装包。
+- 当仅 `cga.version` 更新时，宿主会下载校验新的 `.cga` 到用户数据目录并直接刷新重载，无需重新安装或修改安装目录。
 
 ## 运行仓库示例
 
