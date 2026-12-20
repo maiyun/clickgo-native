@@ -1,29 +1,153 @@
-# ClickGo Native (v4 - Rust + Tauri 2)
+# ClickGo Native
+
+<p align="center"><img src="https://raw.githubusercontent.com/maiyun/clickgo-native/master/crates/clickgo-native/assets/icon.png" width="100" height="100" alt="ClickGo Native"></p>
+<p align="center">
+    <a href="https://github.com/maiyun/clickgo-native/blob/master/LICENSE">
+        <img alt="License" src="https://img.shields.io/github/license/maiyun/clickgo-native?color=blue" />
+    </a>
+    <a href="https://crates.io/crates/clickgo-native">
+        <img alt="Crates.io" src="https://img.shields.io/crates/v/clickgo-native?color=brightgreen" />
+    </a>
+    <a href="https://github.com/maiyun/clickgo-native/releases">
+        <img alt="GitHub releases" src="https://img.shields.io/github/v/release/maiyun/clickgo-native?color=brightgreen&logo=github" />
+    </a>
+    <a href="https://github.com/maiyun/clickgo-native/issues">
+        <img alt="GitHub issues" src="https://img.shields.io/github/issues/maiyun/clickgo-native?color=blue&logo=github" />
+    </a>
+</p>
 
 [简体中文](./doc/README.sc.md)
 
-ClickGo Native v4 is a ground-up Rust + Tauri v2 desktop host for ClickGo (`.cga`) applications.
+Run [ClickGo](https://github.com/maiyun/clickgo) applications natively on Windows, macOS, and Linux, powered by Rust and Tauri.
 
-## Architecture
+## Two Ways to Build Desktop Apps
 
-- **`crates/clickgo-native-core`**: Pure Rust headless primitives with zero GUI dependency — fine-grained permission engine (dot-separated wildcards + scoped JSON rules + `root`), session registry with handle ownership enforcement and automatic cleanup, FS/chunked IO/BLAKE3+SHA256 hash, debounced FS watcher, isolated JSON storage & OS keyring secrets, bundled WAL SQLite, CORS-free HTTP + disk-streaming upload/download, WebSocket, TCP, and loopback Streamable HTTP MCP server.
-- **`crates/clickgo-native`**: Tauri v2 desktop host library providing `ClickGoApp::builder()`, a loopback-only read-only asset server (`http://127.0.0.1:<port>`) with authenticated `/__cg_host/invoke` bridge (`window.__CLICKGO_HOST__`, task-scoped event routing, no `__TAURI__` exposure), dynamic system tray & headless window lifecycle (`quitOnClose: false` destroys the WebView while keeping Rust tasks & MCP alive), and declarative/scoped custom Rust command registration (`ext.<ns>.<action>`).
-- **`crates/clickgo-native-shell`**: Prebuilt universal Rust runtime shell for packaging `.cga` apps without installing a Rust toolchain.
-- **`examples/demo`**: Interactive desktop demo running an actual compiled ClickGo `.cga` package (`examples/demo/web/app.cga`), showcasing multi-session permissions, dynamic approval prompts, user-picked implicit file grants, headless Rust daemon + tray persistence, SQLite isolation, FS watcher, TCP loopback, MCP, and custom `ext.demo.*` Rust extensions.
+### 1. Standard ClickGo Apps (No Rust Required)
 
-## Quick Start
+If your app is built purely with ClickGo (`.cga`), you do not need to install Rust. Add a `manifest.json` alongside your app and use [ClickGo Compiler](https://github.com/maiyun/clickgo-compiler) to run or package it directly:
 
 ```sh
-# 1. Run core unit tests (no GUI libs required)
+npm i clickgo-compiler -g
+
+# Run directly
+clickgo --run .
+
+# Build installers for target platforms
+clickgo --native --platform linux --format deb,tar.gz
+clickgo --native --platform win --format zip,nsis
+clickgo --native --platform mac --arch arm64 --format dmg,zip
+```
+
+**`manifest.json` example:**
+
+```json
+{
+    "id": "net.example.myapp",
+    "name": "My ClickGo App",
+    "version": "1.0.0",
+    "app": "app.cga",
+    "window": {
+        "width": 1120,
+        "height": 740,
+        "frame": false,
+        "quitOnClose": true
+    },
+    "tray": {
+        "enabled": false
+    },
+    "permissions": [
+        "window.*",
+        "system.*",
+        "storage.app",
+        "db.app",
+        {
+            "allow": "fs.*",
+            "scope": {
+                "paths": ["$APP_DATA/**", "$DOCUMENTS/**"],
+                "deny": ["**/.env", "**/.ssh/**"]
+            }
+        }
+    ],
+    "pregrant": "all",
+    "build": {
+        "outDir": "release",
+        "icon": "./icon.png",
+        "description": "My ClickGo desktop application",
+        "author": "Author <dev@example.com>",
+        "categories": ["Utility"]
+    }
+}
+```
+
+When no custom `index.html` is provided, ClickGo Native renders a built-in frameless splash screen automatically using your app name, icon, and background color, then hands over to your ClickGo `Form`.
+
+### 2. Custom Rust Desktop Apps
+
+When your software needs headless background services (such as folder sync after the window is closed), native hardware integrations, or custom business commands, add `clickgo-native` to your Rust project:
+
+```toml
+[dependencies]
+clickgo-native = "4"
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[build-dependencies]
+tauri-build = "2"
+```
+
+```rust
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use clickgo_native::ClickGoApp;
+use serde_json::json;
+
+fn main() {
+    ClickGoApp::builder()
+        .on_setup(|host| {
+            // Start headless background tasks or register MCP tools here.
+            // They continue running when `window.quitOnClose` is false.
+            let _ = host;
+            Ok(())
+        })
+        .command("ext.sync.status")
+        .public()
+        .handle(|_ctx, _payload| async move {
+            Ok(json!({ "status": "idle" }))
+        })
+        .command("ext.sync.start")
+        .require("ext.sync.control")
+        .handle(|ctx, _payload| async move {
+            ctx.emit("ext.sync.changed", &json!({ "running": true }));
+            Ok(json!(true))
+        })
+        .run(tauri::generate_context!())
+        .expect("failed to launch application");
+}
+```
+
+Then run or package with `clickgo --run .` / `clickgo --native .` (or `cargo run` / `cargo build --release`).
+
+## Features
+
+- **Window & Tray**: Frameless window controls, dynamic system tray tooltip and menu, single-instance focus, file associations, drag-and-drop file open, and optional background persistence when the window closes (`quitOnClose: false`).
+- **Permissions**: Host-level permission ceiling (`manifest.json`), dot-separated wildcards (`fs.*`, `net.http.*`, `root`), scoped path/URL/host/resource rules with `deny` precedence, interactive approval dialogs, and implicit single-path grants from OS file pickers and drops.
+- **Local IO & Data**: Async file operations, chunked read/write, BLAKE3/SHA-256 streaming hashes, debounced directory watching, app-isolated JSON storage, OS keyring secrets, and bundled SQLite.
+- **Networking**: CORS-free HTTP requests, streaming file uploads/downloads with progress and cancellation, WebSockets with custom headers, and TCP clients/listeners.
+- **Local MCP & Updates**: Built-in loopback Streamable HTTP MCP server for AI agents and SHA-256 verified software updates.
+
+## Running the Example
+
+```sh
+# Run headless core tests
 cargo test -p clickgo-native-core
 
-# 2. Run the interactive desktop demo with real ClickGo .cga (requires Tauri v2 OS deps)
+# Launch the interactive desktop demo (custom Rust host)
 cargo run -p clickgo-native-demo
 
-# 3. Run the universal zero-Rust shell against any app directory with manifest.json
+# Launch any app directory directly with the universal shell
 cargo run -p clickgo-native-shell -- --app-dir ./examples/demo/web
 ```
 
 ## License
 
-Apache-2.0. See [LICENSE](./LICENSE).
+Published under the [Apache-2.0](./LICENSE) license.

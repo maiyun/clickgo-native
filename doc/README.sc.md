@@ -1,21 +1,153 @@
-# ClickGo Native v4（Rust + Tauri 2）
+# ClickGo Native
 
-ClickGo Native v4 彻底告别 Electron，采用纯 Rust + Tauri v2 重构为**同源单内核、双形态分发**的桌面宿主：
+<p align="center"><img src="https://raw.githubusercontent.com/maiyun/clickgo-native/master/crates/clickgo-native/assets/icon.png" width="100" height="100" alt="ClickGo Native"></p>
+<p align="center">
+    <a href="https://github.com/maiyun/clickgo-native/blob/master/LICENSE">
+        <img alt="License" src="https://img.shields.io/github/license/maiyun/clickgo-native?color=blue" />
+    </a>
+    <a href="https://crates.io/crates/clickgo-native">
+        <img alt="Crates.io" src="https://img.shields.io/crates/v/clickgo-native?color=brightgreen" />
+    </a>
+    <a href="https://github.com/maiyun/clickgo-native/releases">
+        <img alt="GitHub releases" src="https://img.shields.io/github/v/release/maiyun/clickgo-native?color=brightgreen&logo=github" />
+    </a>
+    <a href="https://github.com/maiyun/clickgo-native/issues">
+        <img alt="GitHub issues" src="https://img.shields.io/github/issues/maiyun/clickgo-native?color=blue&logo=github" />
+    </a>
+</p>
 
-- **`crates/clickgo-native-core`**：无 GUI 依赖的纯 Rust 核心工具库与权限引擎（点分通配 + JSON Scope 约束 + `root`、不可伪造会话令牌、长连接句柄归属校验与自动回收、FS/分片读写/Hash、防抖文件监听、按 `appId` 隔离的 Storage/Keyring/SQLite、HTTP/流式传输/WebSocket/TCP、本地 MCP 服务）。
-- **`crates/clickgo-native`**：Tauri v2 宿主库，提供 `ClickGoApp::builder()`、仅监听本机回环的只读静态服务与 256-bit 密钥鉴权桥接（`window.__CLICKGO_HOST__`，支持任务定向事件隔离，不暴露 `__TAURI__`）、动态系统托盘与无窗口后台常驻（`quitOnClose: false` 关闭窗口即销毁 WebView 释放内存，后台 Rust 与 MCP 持续运行），以及自定义 Rust 命令注册（`ext.<ns>.<action>`）。
-- **`crates/clickgo-native-shell`**：官方预编译通用免 Rust 壳二进制，纯前端 `.cga` 应用无需安装 Rust 工具链即可打包。
-- **`examples/demo`**：加载真实编译产物 `app.cga` 的交互式桌面 Demo，展示高权限与受限插件双会话对比、动态审批弹窗、选文件隐式授权、无窗托盘后台、SQLite 隔离、文件监听、TCP 回环、本地 MCP 与自定义 Rust 扩展。
+[English](../README.md)
 
-## 快速运行
+让 [ClickGo](https://github.com/maiyun/clickgo) 应用原生运行在 Windows、macOS 与 Linux 桌面端，基于 Rust 与 Tauri 构建。
+
+## 两种使用方式
+
+### 1. 纯 ClickGo 前端应用（无需安装 Rust）
+
+如果你的桌面应用完全由 ClickGo（`.cga`）编写，不需要安装 Rust 环境。只需准备一个 `manifest.json`，直接用 [ClickGo Compiler](https://github.com/maiyun/clickgo-compiler) 运行或跨平台打包即可：
 
 ```sh
-# 运行核心库单元测试（无需图形库）
+npm i clickgo-compiler -g
+
+# 直接启动运行
+clickgo --run .
+
+# 打包各平台安装包
+clickgo --native --platform linux --format deb,tar.gz
+clickgo --native --platform win --format zip,nsis
+clickgo --native --platform mac --arch arm64 --format dmg,zip
+```
+
+**`manifest.json` 示例：**
+
+```json
+{
+    "id": "net.example.myapp",
+    "name": "My ClickGo App",
+    "version": "1.0.0",
+    "app": "app.cga",
+    "window": {
+        "width": 1120,
+        "height": 740,
+        "frame": false,
+        "quitOnClose": true
+    },
+    "tray": {
+        "enabled": false
+    },
+    "permissions": [
+        "window.*",
+        "system.*",
+        "storage.app",
+        "db.app",
+        {
+            "allow": "fs.*",
+            "scope": {
+                "paths": ["$APP_DATA/**", "$DOCUMENTS/**"],
+                "deny": ["**/.env", "**/.ssh/**"]
+            }
+        }
+    ],
+    "pregrant": "all",
+    "build": {
+        "outDir": "release",
+        "icon": "./icon.png",
+        "description": "我的 ClickGo 桌面应用",
+        "author": "Author <dev@example.com>",
+        "categories": ["Utility"]
+    }
+}
+```
+
+如果不提供自定义 `index.html`，宿主会自动使用应用名称、图标和背景色展示内置无边框启动页，加载完成后切换到 ClickGo 主窗体。
+
+### 2. 自定义 Rust 桌面应用
+
+如果应用需要无窗口后台常驻（如关闭窗口后继续执行文件夹同步）、硬件接入或自定义原生能力，可在 Rust 项目中直接引入 `clickgo-native`：
+
+```toml
+[dependencies]
+clickgo-native = "4"
+serde_json = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+
+[build-dependencies]
+tauri-build = "2"
+```
+
+```rust
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use clickgo_native::ClickGoApp;
+use serde_json::json;
+
+fn main() {
+    ClickGoApp::builder()
+        .on_setup(|host| {
+            // 在此启动无窗口后台任务或注册本地 MCP 工具。
+            // 当 window.quitOnClose 为 false 时，关闭窗口后后台仍持续运行。
+            let _ = host;
+            Ok(())
+        })
+        .command("ext.sync.status")
+        .public()
+        .handle(|_ctx, _payload| async move {
+            Ok(json!({ "status": "idle" }))
+        })
+        .command("ext.sync.start")
+        .require("ext.sync.control")
+        .handle(|ctx, _payload| async move {
+            ctx.emit("ext.sync.changed", &json!({ "running": true }));
+            Ok(json!(true))
+        })
+        .run(tauri::generate_context!())
+        .expect("failed to launch application");
+}
+```
+
+编写完成后同样可使用 `clickgo --run .` / `clickgo --native .`（或 `cargo run` / `cargo build --release`）运行与打包。
+
+## 核心能力
+
+- **窗口与系统托盘**：无边框窗体控制、动态托盘菜单与提示、单实例唤醒、文件关联与拖入打开，支持关闭窗口后后台常驻（`quitOnClose: false`）。
+- **细粒度权限**：由 `manifest.json` 统一声明能力上限，支持通配（如 `fs.*`、`net.http.*`、`root`）、路径/URL/主机/业务资源作用域、显式拒绝优先、动态弹窗审批，以及系统文件选择器与拖拽带来的单路径隐式授权。
+- **本地文件与数据**：异步文件读写与分片传输、BLAKE3/SHA-256 流式校验、防抖目录监听、按应用隔离的 JSON 存储、系统密钥链与内置 SQLite。
+- **网络能力**：无跨域限制的 HTTP 请求、带进度与取消的流式上传下载、支持自定义请求头的 WebSocket 以及原生 TCP 客户端/监听。
+- **本地 MCP 与更新**：内置本机 Streamable HTTP MCP 服务供 AI 客户端调用，支持带 SHA-256 校验的应用更新。
+
+## 运行仓库示例
+
+```sh
+# 运行核心库单元测试
 cargo test -p clickgo-native-core
 
-# 启动真实 .cga 综合桌面 Demo（Linux 需先安装 Tauri v2 系统开发库）
+# 启动交互式桌面示例（自定义 Rust 宿主）
 cargo run -p clickgo-native-demo
 
-# 使用通用免 Rust 壳直接加载应用目录
+# 使用通用壳直接加载本地应用目录
 cargo run -p clickgo-native-shell -- --app-dir ./examples/demo/web
 ```
+
+## 许可
+
+本库使用 [Apache-2.0](../LICENSE) 许可。
