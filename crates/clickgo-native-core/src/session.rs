@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::error::{NativeError, NativeResult};
 use crate::manifest::{Manifest, validate_app_id};
-use crate::permission::{EffectivePolicy, PermissionRule, Policy, ScopeVars};
+use crate::permission::{EffectivePolicy, PermissionRule, Policy, ScopeVars, action_matches};
 
 /// Kind of long-lived resource owned by a session, reclaimed automatically when the task ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -215,6 +215,27 @@ impl SessionManager {
                                 && !pregrant_policy.has_unscoped_allow_without_deny(action)
                                 && ceiling_allows_action
                             {
+                                pending_rules.push(rule);
+                            }
+                        } else if action == "root" || action == "*" || action.ends_with(".*") {
+                            // Wildcard/root request (e.g. ClickGo's default `permissions: ['root']`)
+                            // against a least-privilege manifest grants the matching subset of
+                            // `pregrant_rules`, still strictly bounded by `ceiling ∩ pregrant_cap`.
+                            let mut matched_any = false;
+                            for pg in &pregrant_rules {
+                                let pg_action = match pg {
+                                    PermissionRule::AllowShort(a)
+                                    | PermissionRule::Allow { allow: a, .. } => Some(a.as_str()),
+                                    PermissionRule::Deny { .. } => None,
+                                };
+                                if let Some(a) = pg_action
+                                    && action_matches(action, a)
+                                {
+                                    granted_rules.push(pg.clone());
+                                    matched_any = true;
+                                }
+                            }
+                            if !matched_any && ceiling_allows_action {
                                 pending_rules.push(rule);
                             }
                         } else if ceiling_allows_action {
@@ -498,6 +519,42 @@ mod tests {
             guard_after
                 .check_path("fs.read", Path::new("/etc/passwd"))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn root_request_grants_least_privilege_pregrant_subset() {
+        let vars = ScopeVars::from_system(PathBuf::from("/tmp/cg-notepad-test"));
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "net.maiyun.notepad",
+            "name": "Notepad",
+            "permissions": ["window.*", "system.*", "storage.app", "fs.*"],
+            "pregrant": "all"
+        }))
+        .unwrap();
+
+        let mgr = SessionManager::new(manifest, vars).unwrap();
+        let boot = mgr.boot_token();
+        let (reg, _) = mgr
+            .register_task(
+                &boot,
+                "task-main".into(),
+                "net.maiyun.notepad".into(),
+                vec![PermissionRule::allow("root")],
+            )
+            .unwrap();
+        assert!(
+            !reg.granted.is_empty(),
+            "requesting `root` with `pregrant: all` must grant the manifest's pregrant subset"
+        );
+
+        let guard = mgr.authenticate(&reg.session_token).unwrap();
+        assert!(guard.check("window.control").is_ok());
+        assert!(guard.check("window.state").is_ok());
+        assert!(guard.check("storage.app").is_ok());
+        assert!(
+            guard.check("net.tcp.connect").is_err(),
+            "host ceiling must still block permissions not declared in manifest.json"
         );
     }
 }
