@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "clickgo-native"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "clickgo-native-core"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "clickgo-native-demo"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "clickgo-native",
  "serde",
@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "clickgo-native-shell"
-version = "4.0.0"
+version = "4.0.1"
 dependencies = [
  "clickgo-native",
  "tauri",

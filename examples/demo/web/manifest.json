@@ -1,7 +1,7 @@
 {
   "id": "net.maiyun.clickgo.demo",
   "name": "ClickGo Native v4 Demo",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "app": "app.cga",
   "window": {
     "width": 1160,
