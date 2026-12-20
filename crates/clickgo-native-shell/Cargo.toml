@@ -1,0 +1,19 @@
+[package]
+name = "clickgo-native-shell"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+publish = false
+exclude = ["gen/**"]
+description = "Prebuilt universal Rust runtime shell for zero-Rust ClickGo desktop packaging"
+
+[dependencies]
+clickgo-native.workspace = true
+tauri.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true

@@ -1,0 +1,100 @@
+{
+    "appTitle": "ClickGo Native v4 Demo",
+    "switchLang": "简体中文",
+    "role": {
+        "adminBtn": "Privileged App (root)",
+        "pluginBtn": "Restricted Plugin (plugin)",
+        "adminLabel": "net.maiyun.clickgo.demo (root)",
+        "pluginLabel": "net.maiyun.demo.plugin (restricted)"
+    },
+    "daemon": {
+        "checking": "Rust Daemon Heartbeat: Checking...",
+        "running": "Rust Daemon Heartbeat: #? (Active)",
+        "paused": "Rust Daemon Heartbeat: #? (Paused)",
+        "shell": "Universal Zero-Rust Shell (no ext.demo.*)",
+        "error": "Daemon Error: ?",
+        "unknownError": "Unknown error"
+    },
+    "sec1": {
+        "title": "1. Permission Model, Dynamic Approval & Scope Guard",
+        "desc": "Current identity: ?. Host ceiling is enforced in Rust via manifest.json.",
+        "hostInfo": "Inspect Host & Session",
+        "checkTemp": "Check Allowed Path ($TEMP)",
+        "checkPasswd": "Check Denied Path (/etc/passwd)",
+        "requestControl": "Request ext.demo.control (Dialog)",
+        "requestReason": "Allow pausing and resuming the background Rust sync daemon"
+    },
+    "sec2": {
+        "title": "2. Headless Rust Daemon & Custom Extensions (ext.demo.*)",
+        "descDaemon": "Closing the window destroys the WebView to free RAM while the Rust heartbeat, tray, and MCP keep running. Click the tray icon to reopen and see the counter keep growing.",
+        "descShell": "Running inside the universal zero-Rust shell (clickgo-native-shell), where only built-in host commands are available. Run clickgo-native-demo to test custom Rust daemons and ext.demo.*.",
+        "status": "ext.demo.daemonStatus (public)",
+        "toggle": "ext.demo.toggleSync (needs ext.demo.control)",
+        "bucketOk": "Bind tenant-a/shared-docs",
+        "bucketDeny": "Bind tenant-b/private (denied)"
+    },
+    "sec3": {
+        "title": "3. Window, Tray, Dialogs & Updater",
+        "trayUpdate": "Update Tray Tooltip & Menu",
+        "windowClose": "Close Window (Keep Tray & Daemon)",
+        "notify": "Send OS Notification",
+        "dialog": "OS Message Dialog",
+        "clipboard": "Clipboard Read / Write",
+        "checkUpdate": "Check Updates",
+        "quit": "Quit App Completely",
+        "trayTooltip": "ClickGo Demo (.cga) - Updated by ? (?)",
+        "trayOpen": "Open Main Window",
+        "traySync": "Sync Now (?)",
+        "trayQuit": "Quit",
+        "notifyBody": "System notification from real .cga (?)",
+        "dialogMsg": "Native OS message dialog invoked via clickgo.native.dialog.",
+        "dialogDetail": "Active session: ?",
+        "dialogOk": "Confirm",
+        "dialogCancel": "Cancel"
+    },
+    "sec4": {
+        "title": "4. Native IO: FS / BLAKE3 / Watcher / Picker Implicit Grant",
+        "fsDemo": "Write /tmp & Compute BLAKE3",
+        "watchStart": "Start /tmp Watcher",
+        "watchStop": "Stop /tmp Watcher",
+        "pickAndRead": "Pick File & Read Directly (Implicit Grant)",
+        "pickTitle": "Select any text file"
+    },
+    "sec5": {
+        "title": "5. SQLite (Isolated by appId) & Storage",
+        "dbDemo": "SQLite Create / Insert / Query",
+        "storageDemo": "Read / Write Isolated Storage"
+    },
+    "sec6": {
+        "title": "6. TCP / Local MCP / ClickGo Shared Command",
+        "tcpDemo": "TCP Local Listen & Loopback Echo",
+        "mcpInfo": "Get Local MCP Connection Info",
+        "mcpCall": "Call Local MCP Tool via HTTP",
+        "counterAdd": "ClickGo Command +1 (?)"
+    },
+    "log": {
+        "title": "Execution Log",
+        "session": "Active Session: ?",
+        "clear": "Clear",
+        "notNative": "Not running inside ClickGo Native v4 host",
+        "noSession": "No Rust host session found for current task",
+        "ready": "ClickGo native Form ready with dual isolated sessions",
+        "trayMenu": "Received tray menu event",
+        "trayClick": "Received tray click event",
+        "openFiles": "Received OS openFiles / drop event",
+        "fsWatch": "Received fs.watch event",
+        "tcpEvent": "Received TCP event",
+        "switchedRole": "Switched active session -> ?",
+        "switchedLang": "Switched UI language -> ?",
+        "actionRequestControl": "Request ext.demo.control via dialog",
+        "actionWindowClose": "window.close (keep tray & Rust daemon)",
+        "actionFsDemo": "Write /tmp/clickgo-v4-cga.txt & BLAKE3",
+        "actionWatchStart": "Start watching /tmp",
+        "actionWatchStop": "Stop watching /tmp",
+        "actionPickAndRead": "Pick file & read with implicit grant",
+        "actionDbDemo": "SQLite isolated read/write by appId",
+        "actionStorageDemo": "Isolated storage read/write",
+        "actionTcpDemo": "TCP loopback listen & echo",
+        "actionMcpCall": "Call local MCP tool via HTTP"
+    }
+}

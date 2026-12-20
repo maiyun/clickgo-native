@@ -1,0 +1,187 @@
+<!DOCTYPE HTML>
+<html>
+<head>
+<title>__CG_APP_NAME_HTML__</title>
+<meta http-equiv="Content-Type" content="text/html;charset=UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no">
+<script>
+window.clickgo = {
+    'config': {
+        'cdn': __CG_CLICKGO_CDN_JSON__,
+    },
+    'global': {},
+};
+window.__CG_BOOT_CONFIG__ = {
+    'app': __CG_APP_FILE_JSON__,
+    'appId': __CG_APP_ID_JSON__,
+};
+</script>
+<script type="importmap">
+{
+    "imports": {
+        "clickgo": __CG_CLICKGO_URL_JSON__
+    }
+}
+</script>
+<style>
+@keyframes cg-splash-spin {
+    0% {
+        transform: rotate(0deg);
+    }
+    100% {
+        transform: rotate(360deg);
+    }
+}
+html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    font-family: 'Noto Sans Regular', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft Yahei', sans-serif;
+}
+#cg-splash-main {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 99999;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-user-drag: none;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: oklch(1 0 0);
+    --g-cubic: cubic-bezier(.39, .575, .565, 1);
+}
+#cg-splash-box {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    background: __CG_SPLASH_BG__;
+    overflow: hidden;
+}
+#cg-splash-box .hl-1 {
+    position: absolute;
+    width: 80%;
+    height: 80%;
+    right: 0;
+    top: 0;
+    pointer-events: none;
+    background: radial-gradient(at 80% 20%, oklch(1 0 0 / .2), oklch(1 0 0 / 0) 60%);
+}
+#cg-splash-box .title {
+    font-size: 42px;
+    font-weight: lighter;
+    text-align: center;
+    padding: 0 24px 32px;
+    position: relative;
+}
+#cg-splash-box .progress {
+    height: 3px;
+    width: 22%;
+    min-width: 90px;
+    margin: 0 auto;
+    background: rgba(255, 255, 255, .18);
+    position: relative;
+}
+#cg-splash-block {
+    transition: width 7s ease-out;
+    background: rgba(255, 255, 255, .65);
+    height: 3px;
+    width: 0%;
+}
+#cg-splash-close {
+    fill: rgba(255, 255, 255, .7);
+    position: absolute;
+    right: 0;
+    top: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 35px;
+    height: 35px;
+    cursor: pointer;
+    transition: all .3s var(--g-cubic);
+}
+#cg-splash-close:hover {
+    background: rgba(0, 0, 0, .1);
+    fill: #fff;
+}
+#cg-splash-close:active {
+    background: rgba(0, 0, 0, .2);
+    fill: #fff;
+}
+#cg-splash-box .logo {
+    position: absolute;
+    left: 10px;
+    top: 10px;
+    pointer-events: none;
+}
+#cg-splash-box .logo img {
+    display: block;
+    width: 50px;
+    height: 50px;
+    object-fit: contain;
+}
+#cg-splash-box .bottom {
+    font-size: 12px;
+    color: rgba(255, 255, 255, .75);
+    position: absolute;
+    left: 10px;
+    bottom: 10px;
+    display: flex;
+    align-items: center;
+    pointer-events: none;
+}
+#cg-splash-box .loading {
+    width: 12px;
+    height: 12px;
+}
+#cg-splash-box .loading::after {
+    content: ' ';
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    border: 1px solid transparent;
+    border-color: rgba(255, 255, 255, .75) transparent rgba(255, 255, 255, .75) transparent;
+    animation: cg-splash-spin 1.2s linear infinite;
+    box-sizing: border-box;
+}
+#cg-splash-text {
+    margin-left: 7px;
+}
+</style>
+</head>
+<body>
+<div id="cg-splash-main">
+    <div id="cg-splash-box">
+        <div class="hl-1"></div>
+        <div class="title">__CG_APP_NAME_HTML__</div>
+        <div class="progress">
+            <div id="cg-splash-block"></div>
+        </div>
+        <div id="cg-splash-close" title="Close">
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24">
+                <path d="M6.22566 4.81096C5.83514 4.42044 5.20197 4.42044 4.81145 4.81096C4.42092 5.20148 4.42092 5.83465 4.81145 6.22517L10.5862 11.9999L4.81151 17.7746C4.42098 18.1651 4.42098 18.7983 4.81151 19.1888C5.20203 19.5793 5.8352 19.5793 6.22572 19.1888L12.0004 13.4141L17.7751 19.1888C18.1656 19.5793 18.7988 19.5793 19.1893 19.1888C19.5798 18.7983 19.5798 18.1651 19.1893 17.7746L13.4146 11.9999L19.1893 6.22517C19.5799 5.83465 19.5799 5.20148 19.1893 4.81096C18.7988 4.42044 18.1657 4.42044 17.7751 4.81096L12.0004 10.5857L6.22566 4.81096Z" />
+            </svg>
+        </div>
+        <div class="logo">
+            <img src="__CG_SPLASH_ICON__" alt="" draggable="false">
+        </div>
+        <div class="bottom">
+            <div class="loading"></div>
+            <div id="cg-splash-text">Loading...</div>
+        </div>
+    </div>
+</div>
+<script type="module" src="./__cg_default/boot.js"></script>
+</body>
+</html>

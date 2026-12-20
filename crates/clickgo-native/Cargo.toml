@@ -1,0 +1,36 @@
+[package]
+name = "clickgo-native"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["clickgo", "tauri", "desktop", "webview", "native"]
+categories = ["gui", "development-tools"]
+description = "Tauri v2 desktop host, permission gateway, and Rust SDK for ClickGo Native"
+
+[dependencies]
+clickgo-native-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+base64.workspace = true
+uuid.workspace = true
+axum.workspace = true
+mime_guess.workspace = true
+dirs.workspace = true
+
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+tauri-plugin-notification.workspace = true
+tauri-plugin-clipboard-manager.workspace = true
+tauri-plugin-opener.workspace = true
+tauri-plugin-single-instance.workspace = true
+tauri-plugin-autostart.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"

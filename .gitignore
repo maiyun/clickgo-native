@@ -1,10 +1,8 @@
-.vscode/
-.VSCodeCounter/
-.vs/
-.git/
-node_modules/
-.npmrc
+/target
+**/gen
+**/*.rs.bk
+*.log
 .DS_Store
-*.d.ts
-!/types/*.d.ts
-package-lock.json
+Thumbs.db
+/examples/demo/app/app.pack.js
+/examples/demo/web/.runtime-data

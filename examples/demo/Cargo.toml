@@ -1,0 +1,19 @@
+[package]
+name = "clickgo-native-demo"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Interactive demo showcasing ClickGo Native v4 Rust host, permission model, headless daemon, and custom Rust extensions"
+
+[dependencies]
+clickgo-native.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tauri.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true

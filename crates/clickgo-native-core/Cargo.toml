@@ -1,0 +1,33 @@
+[package]
+name = "clickgo-native-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["clickgo", "desktop", "permissions", "mcp", "native"]
+categories = ["development-tools", "os"]
+description = "Core Rust runtime primitives, permission engine, and local services for ClickGo Native"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+base64.workspace = true
+hex.workspace = true
+blake3.workspace = true
+sha2.workspace = true
+globset.workspace = true
+url.workspace = true
+dirs.workspace = true
+notify.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+tokio-tungstenite.workspace = true
+keyring.workspace = true
+axum.workspace = true

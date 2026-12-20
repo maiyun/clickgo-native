@@ -1,0 +1,16 @@
+{
+    "id": "net.maiyun.clickgo.demo",
+    "name": "ClickGo Native v4 Demo",
+    "ver": 1,
+    "version": "4.0",
+    "author": "clickgo",
+    "controls": [
+        "/clickgo/control/common",
+        "/clickgo/control/form"
+    ],
+    "locales": {
+        "/package/locale/sc": "sc",
+        "/package/locale/en": "en"
+    },
+    "main": "/package/form/main"
+}

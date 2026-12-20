@@ -1,0 +1,100 @@
+{
+    "appTitle": "ClickGo Native v4 演示",
+    "switchLang": "English",
+    "role": {
+        "adminBtn": "高权限 App (root)",
+        "pluginBtn": "受限插件 App (plugin)",
+        "adminLabel": "net.maiyun.clickgo.demo (root)",
+        "pluginLabel": "net.maiyun.demo.plugin (受限)"
+    },
+    "daemon": {
+        "checking": "Rust 后台心跳: 检测中...",
+        "running": "Rust 后台心跳: #? (同步中)",
+        "paused": "Rust 后台心跳: #? (已暂停)",
+        "shell": "通用免 Rust 壳（无 ext.demo.* 扩展）",
+        "error": "后台状态异常: ?",
+        "unknownError": "未知错误"
+    },
+    "sec1": {
+        "title": "1. 权限模型与动态审批 / Scope 拦截",
+        "desc": "当前身份：?。宿主天花板由 Rust 侧 manifest.json 强制收口。",
+        "hostInfo": "查询宿主与会话信息",
+        "checkTemp": "校验允许路径 ($TEMP)",
+        "checkPasswd": "校验越权路径 (/etc/passwd)",
+        "requestControl": "动态弹窗申请 ext.demo.control",
+        "requestReason": "允许控制后台 Rust 同步引擎的暂停与恢复"
+    },
+    "sec2": {
+        "title": "2. 无窗口常驻后台与自定义 Rust 扩展 (ext.demo.*)",
+        "descDaemon": "关闭窗口后 WebView 销毁释放内存，但 Rust 后台心跳、托盘和 MCP 继续运行。点托盘图标可重新打开窗口查看增长中的计数。",
+        "descShell": "当前运行在通用免 Rust 壳（clickgo-native-shell）中，仅内置宿主命令可用；体验自定义 Rust 后台与 ext.demo.* 请运行 clickgo-native-demo。",
+        "status": "ext.demo.daemonStatus (公开)",
+        "toggle": "ext.demo.toggleSync (需 ext.demo.control)",
+        "bucketOk": "绑定 tenant-a/shared-docs",
+        "bucketDeny": "绑定 tenant-b/private (越权)"
+    },
+    "sec3": {
+        "title": "3. 窗口、系统托盘、弹窗与更新",
+        "trayUpdate": "更新托盘 Tooltip 与菜单",
+        "windowClose": "关闭窗口（保留托盘和后台）",
+        "notify": "发系统通知",
+        "dialog": "原生消息弹窗",
+        "clipboard": "剪贴板读写测试",
+        "checkUpdate": "检测软件更新",
+        "quit": "彻底退出软件",
+        "trayTooltip": "ClickGo Demo (.cga) - 已由 ? 更新 (?)",
+        "trayOpen": "打开主窗口",
+        "traySync": "立即同步 (?)",
+        "trayQuit": "退出程序",
+        "notifyBody": "来自真实 .cga (?) 的系统通知",
+        "dialogMsg": "这是通过 clickgo.native.dialog 唤起的原生系统消息框。",
+        "dialogDetail": "当前会话身份：?",
+        "dialogOk": "确认",
+        "dialogCancel": "取消"
+    },
+    "sec4": {
+        "title": "4. 本地 IO：FS / BLAKE3 / 监听 / 选文件隐式授权",
+        "fsDemo": "写入 /tmp 并算 BLAKE3",
+        "watchStart": "启动 /tmp 文件监听",
+        "watchStop": "停止 /tmp 文件监听",
+        "pickAndRead": "选文件并直接读取（隐式授权）",
+        "pickTitle": "选择任意文本文件"
+    },
+    "sec5": {
+        "title": "5. SQLite（按 appId 隔离）与 Storage",
+        "dbDemo": "SQLite 建表 / 插入 / 查询",
+        "storageDemo": "读写隔离 Storage"
+    },
+    "sec6": {
+        "title": "6. TCP / 本地 MCP / ClickGo 命令",
+        "tcpDemo": "TCP 本地监听与回环收发",
+        "mcpInfo": "获取本地 MCP 连接信息",
+        "mcpCall": "HTTP 直连本地 MCP 调工具",
+        "counterAdd": "ClickGo Command +1 (?)"
+    },
+    "log": {
+        "title": "执行日志",
+        "session": "当前会话：?",
+        "clear": "清空",
+        "notNative": "当前未运行在 ClickGo Native v4 宿主环境中",
+        "noSession": "未找到当前任务的 Rust 宿主会话",
+        "ready": "ClickGo 原生 Form 窗体已就绪，已接入双隔离会话",
+        "trayMenu": "收到托盘菜单事件",
+        "trayClick": "收到托盘点击事件",
+        "openFiles": "收到系统文件拖入/打开事件",
+        "fsWatch": "收到文件监听事件",
+        "tcpEvent": "收到 TCP 事件",
+        "switchedRole": "已切换调用会话 -> ?",
+        "switchedLang": "已切换界面语言 -> ?",
+        "actionRequestControl": "动态弹窗申请 ext.demo.control",
+        "actionWindowClose": "window.close (保留托盘与 Rust 后台)",
+        "actionFsDemo": "写入 /tmp/clickgo-v4-cga.txt 并算 BLAKE3",
+        "actionWatchStart": "启动监听 /tmp",
+        "actionWatchStop": "停止监听",
+        "actionPickAndRead": "选文件并利用隐式授权读取",
+        "actionDbDemo": "SQLite 按 appId 隔离读写",
+        "actionStorageDemo": "Storage 隔离读写",
+        "actionTcpDemo": "TCP 本地监听 + 回环收发",
+        "actionMcpCall": "HTTP 直连本地 MCP 调工具"
+    }
+}

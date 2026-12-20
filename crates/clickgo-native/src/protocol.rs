@@ -1,0 +1,299 @@
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response as AxumResponse;
+use axum::routing::{get, post};
+use axum::Json;
+use clickgo_native_core::error::{NativeError, NativeResult};
+use clickgo_native_core::manifest::Manifest;
+
+use crate::bridge::{BridgeRequest, BridgeResponse, RegisteredCommand, invoke_bridge};
+use crate::window::HostHandle;
+
+const DEFAULT_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Virtual mount mapping a URL prefix to either a local directory or a single local file.
+#[derive(Debug, Clone)]
+pub struct ProtocolMount {
+    pub prefix: String,
+    pub root: PathBuf,
+}
+
+type BridgeTarget = Arc<OnceLock<(HostHandle, Arc<HashMap<String, RegisteredCommand>>)>>;
+
+#[derive(Clone)]
+pub struct LocalServerHandle {
+    pub origin: String,
+    pub asset_prefix: String,
+    pub bridge_secret: String,
+    bridge_target: BridgeTarget,
+}
+
+impl LocalServerHandle {
+    pub fn bind_bridge(
+        &self,
+        host: HostHandle,
+        custom_commands: Arc<HashMap<String, RegisteredCommand>>,
+    ) {
+        let _ = self.bridge_target.set((host, custom_commands));
+    }
+}
+
+#[derive(Clone)]
+struct AssetServerState {
+    web_root: PathBuf,
+    mounts: Arc<Vec<ProtocolMount>>,
+    manifest: Manifest,
+    asset_prefix: String,
+    bridge_secret: String,
+    bridge_target: BridgeTarget,
+}
+
+/// Start a loopback-only (`127.0.0.1:0`) HTTP server providing read-only application assets
+/// behind a per-process random path prefix, a built-in minimal splash/boot page when the app
+/// omits `index.html`, and the authenticated `/__cg_host/invoke` bridge.
+pub fn start_local_asset_server(
+    web_root: PathBuf,
+    mounts: Vec<ProtocolMount>,
+    manifest: Manifest,
+) -> NativeResult<LocalServerHandle> {
+    let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| NativeError::Network(format!("failed to bind local asset server: {e}")))?;
+    std_listener
+        .set_nonblocking(true)
+        .map_err(|e| NativeError::Network(e.to_string()))?;
+    let addr = std_listener
+        .local_addr()
+        .map_err(|e| NativeError::Network(e.to_string()))?;
+
+    let asset_prefix = format!("s_{}", uuid::Uuid::new_v4().simple());
+    let bridge_secret = format!(
+        "sec_{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let bridge_target = Arc::new(OnceLock::new());
+
+    let state = AssetServerState {
+        web_root,
+        mounts: Arc::new(mounts),
+        manifest,
+        asset_prefix: asset_prefix.clone(),
+        bridge_secret: bridge_secret.clone(),
+        bridge_target: Arc::clone(&bridge_target),
+    };
+
+    let router = Router::new()
+        .route("/__cg_host/invoke", post(handle_bridge_http))
+        .fallback(get(serve_asset_http))
+        .with_state(state);
+
+    tauri::async_runtime::spawn(async move {
+        if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
+            let _ = axum::serve(listener, router).await;
+        }
+    });
+
+    Ok(LocalServerHandle {
+        origin: format!("http://{addr}"),
+        asset_prefix,
+        bridge_secret,
+        bridge_target,
+    })
+}
+
+async fn handle_bridge_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+    Json(request): Json<BridgeRequest>,
+) -> (StatusCode, Json<BridgeResponse>) {
+    let valid_secret = headers
+        .get("x-cg-host-secret")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v == state.bridge_secret);
+    if !valid_secret {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(BridgeResponse::err(NativeError::InvalidSession)),
+        );
+    }
+
+    let Some((host, custom_commands)) = state.bridge_target.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(BridgeResponse::err(NativeError::Internal(
+                "host bridge not ready".into(),
+            ))),
+        );
+    };
+
+    let resp = invoke_bridge(host, custom_commands, request).await;
+    (StatusCode::OK, Json(resp))
+}
+
+async fn serve_asset_http(
+    State(state): State<AssetServerState>,
+    req: Request,
+) -> AxumResponse {
+    let trimmed = req.uri().path().trim_start_matches('/');
+    let prefix_slash = format!("{}/", state.asset_prefix);
+    let entry_rel = state.manifest.entry.trim_start_matches('/');
+    let rel = if trimmed == state.asset_prefix {
+        entry_rel
+    } else if let Some(rest) = trimmed.strip_prefix(&prefix_slash) {
+        if rest.is_empty() { entry_rel } else { rest }
+    } else {
+        return status_response(StatusCode::NOT_FOUND, "Not Found");
+    };
+
+    // Built-in minimal boot script & default icon for apps without a custom index.html.
+    if rel == "__cg_default/boot.js" {
+        return bytes_response(
+            include_bytes!("default_boot.js").to_vec(),
+            "application/javascript; charset=utf-8",
+        );
+    }
+    if rel == "__cg_default/icon.png" {
+        return bytes_response(DEFAULT_ICON_PNG.to_vec(), "image/png");
+    }
+
+    match read_asset(&state.web_root, &state.mounts, rel).await {
+        Ok((bytes, mime)) => bytes_response(bytes, &mime),
+        Err(StatusCode::NOT_FOUND) if rel == entry_rel => {
+            // No custom index.html in web_root: render the host's built-in minimal splash page.
+            let html = render_default_shell_html(&state.web_root, &state.manifest);
+            bytes_response(html.into_bytes(), "text/html; charset=utf-8")
+        }
+        Err(StatusCode::FORBIDDEN) => status_response(StatusCode::FORBIDDEN, "Forbidden"),
+        Err(_) => status_response(StatusCode::NOT_FOUND, &format!("Not Found: {rel}")),
+    }
+}
+
+fn render_default_shell_html(web_root: &Path, manifest: &Manifest) -> String {
+    let bg = manifest
+        .window
+        .background
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains(['<', '>', ';', '{', '}']))
+        .unwrap_or("oklch(.7 .2 43)");
+    let icon_src = manifest
+        .icon
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("./{}", s.trim_start_matches("./").trim_start_matches('/')))
+        .or_else(|| {
+            if web_root.join("icon.png").is_file() {
+                Some("./icon.png".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| "./__cg_default/icon.png".to_string());
+
+    let app_name_html = escape_html(&manifest.name);
+    let cdn_json = serde_json::to_string(&manifest.clickgo.cdn).unwrap_or_else(|_| "\"\"".into());
+    let url_json = serde_json::to_string(&manifest.clickgo.resolved_module_url())
+        .unwrap_or_else(|_| "\"\"".into());
+    let app_file_json =
+        serde_json::to_string(&manifest.app).unwrap_or_else(|_| "\"app.cga\"".into());
+    let app_id_json = serde_json::to_string(&manifest.id).unwrap_or_else(|_| "\"\"".into());
+
+    include_str!("default_shell.html")
+        .replace("__CG_APP_NAME_HTML__", &app_name_html)
+        .replace("__CG_SPLASH_BG__", bg)
+        .replace("__CG_SPLASH_ICON__", &escape_html(&icon_src))
+        .replace("__CG_CLICKGO_CDN_JSON__", &cdn_json)
+        .replace("__CG_CLICKGO_URL_JSON__", &url_json)
+        .replace("__CG_APP_FILE_JSON__", &app_file_json)
+        .replace("__CG_APP_ID_JSON__", &app_id_json)
+}
+
+fn escape_html(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn bytes_response(bytes: Vec<u8>, mime: &str) -> AxumResponse {
+    let mut resp = AxumResponse::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(val) = HeaderValue::from_str(mime) {
+        resp.headers_mut().insert(header::CONTENT_TYPE, val);
+    }
+    resp.headers_mut()
+        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    resp
+}
+
+fn status_response(code: StatusCode, text: &str) -> AxumResponse {
+    let mut resp = AxumResponse::new(Body::from(text.to_string()));
+    *resp.status_mut() = code;
+    resp
+}
+
+async fn read_asset(
+    web_root: &Path,
+    mounts: &[ProtocolMount],
+    rel: &str,
+) -> Result<(Vec<u8>, String), StatusCode> {
+    let target = resolve_mount_or_root(web_root, mounts, rel).ok_or(StatusCode::FORBIDDEN)?;
+    let file_path = if target.is_dir() {
+        target.join("index.html")
+    } else {
+        target
+    };
+    let bytes = tokio::fs::read(&file_path)
+        .await
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let mime = mime_guess::from_path(&file_path)
+        .first_or_octet_stream()
+        .essence_str()
+        .to_string();
+    Ok((bytes, mime))
+}
+
+fn resolve_mount_or_root(web_root: &Path, mounts: &[ProtocolMount], rel: &str) -> Option<PathBuf> {
+    for mount in mounts {
+        let prefix = mount.prefix.trim_matches('/');
+        if prefix.is_empty() {
+            continue;
+        }
+        if rel == prefix {
+            return Some(mount.root.clone());
+        }
+        if let Some(rest) = rel.strip_prefix(&format!("{prefix}/"))
+            && mount.root.is_dir()
+        {
+            return resolve_safe_path(&mount.root, rest);
+        }
+    }
+    resolve_safe_path(web_root, rel)
+}
+
+fn resolve_safe_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut joined = root.to_path_buf();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(seg) => joined.push(seg),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if let (Ok(canon_root), Ok(canon_target)) = (std::fs::canonicalize(root), std::fs::canonicalize(&joined))
+        && !canon_target.starts_with(&canon_root)
+    {
+        return None;
+    }
+    Some(joined)
+}

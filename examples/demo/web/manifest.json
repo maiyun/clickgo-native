@@ -1,0 +1,100 @@
+{
+  "id": "net.maiyun.clickgo.demo",
+  "name": "ClickGo Native v4 Demo",
+  "version": "4.0.0",
+  "app": "app.cga",
+  "window": {
+    "width": 1160,
+    "height": 780,
+    "minWidth": 760,
+    "minHeight": 520,
+    "frame": false,
+    "resizable": true,
+    "showOnStart": true,
+    "quitOnClose": false,
+    "background": "oklch(.7 .2 43)"
+  },
+  "tray": {
+    "enabled": true,
+    "tooltip": "ClickGo Native v4 Demo - Running",
+    "menu": [
+      { "id": "__cg_show__", "label": "Open Window" },
+      { "id": "demo-ping", "label": "Send Tray Event" },
+      { "id": "sep-1", "separator": true },
+      { "id": "__cg_quit__", "label": "Quit" }
+    ]
+  },
+  "singleInstance": true,
+  "openFiles": true,
+  "mcp": {
+    "enabled": true,
+    "discovery": true,
+    "autoStart": false
+  },
+  "permissions": [
+    "host.session.*",
+    "window.*",
+    "tray.*",
+    "system.*",
+    "storage.app",
+    "secret.app",
+    "db.app",
+    "mcp.info",
+    "update.*",
+    {
+      "allow": "fs.*",
+      "scope": {
+        "paths": ["$APP_DATA/**", "$TEMP/**"],
+        "deny": ["**/.env", "**/.ssh/**"]
+      }
+    },
+    {
+      "allow": "net.http.*",
+      "scope": {
+        "urls": ["https://httpbin.org/**", "http://127.0.0.1:*/**"]
+      }
+    },
+    {
+      "allow": "net.tcp.*",
+      "scope": {
+        "hosts": ["127.0.0.1:*"]
+      }
+    },
+    "ext.demo.control",
+    "ext.demo.write",
+    {
+      "allow": "ext.demo.bucket",
+      "scope": {
+        "resources": ["tenant-a/*", "public/*"]
+      }
+    }
+  ],
+  "pregrant": {
+    "default": [
+      "window.state",
+      "storage.app",
+      "db.app",
+      "system.dialog",
+      "system.notify"
+    ],
+    "apps": {
+      "net.maiyun.clickgo.demo": [
+        "root"
+      ],
+      "net.maiyun.demo.plugin": [
+        "window.state",
+        "storage.app",
+        "db.app",
+        "system.dialog",
+        "system.notify",
+        "ext.demo.write",
+        {
+          "allow": "ext.demo.bucket",
+          "scope": {
+            "resources": ["tenant-a/shared-*"]
+          }
+        }
+      ]
+    }
+  }
+}

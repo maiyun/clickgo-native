@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "default",
+  "description": "Minimal Tauri capability; all ClickGo Native commands are served via the authenticated host gateway",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

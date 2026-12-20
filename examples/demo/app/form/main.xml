@@ -1,0 +1,103 @@
+<form
+    :title="l('appTitle')"
+    icon="/package/icon.png"
+    width="1160"
+    height="780"
+    min-width="760"
+    min-height="520"
+    padding="10"
+    direction="v"
+>
+    <!-- 顶部状态、会话切换与语言切换栏 -->
+    <layout gutter="10" align-v="center" style="margin-bottom: 10px;">
+        <tag type="cg" plain>{{daemonText}}</tag>
+        <div style="flex: 1;"></div>
+        <button :type="activeRole === 'admin' ? 'cg' : 'default'" @click="switchRole('admin')">{{l('role.adminBtn')}}</button>
+        <button :type="activeRole === 'plugin' ? 'cg' : 'default'" @click="switchRole('plugin')">{{l('role.pluginBtn')}}</button>
+        <button @click="toggleLang">{{l('switchLang')}}</button>
+    </layout>
+
+    <!-- 主工作区：左侧能力操作区，右侧日志区 -->
+    <layout gutter="10" style="flex: 1; height: 0;">
+        <flow direction="v" style="flex: 1.2; height: 100%;">
+            <layout direction="v" gutter="10">
+                <!-- 1. 权限与动态申请 -->
+                <group :title="l('sec1.title')" padding direction="v">
+                    <layout direction="v" gutter="8">
+                        <label>{{l('sec1.desc', [roleLabel])}}</label>
+                        <layout gutter="8" wrap>
+                            <button type="cg" @click="onHostInfo">{{l('sec1.hostInfo')}}</button>
+                            <button @click="onCheckTempOk">{{l('sec1.checkTemp')}}</button>
+                            <button @click="onCheckPasswdDeny">{{l('sec1.checkPasswd')}}</button>
+                            <button @click="onRequestExtControl">{{l('sec1.requestControl')}}</button>
+                        </layout>
+                    </layout>
+                </group>
+
+                <!-- 2. 无窗口后台与自定义 Rust 扩展 -->
+                <group :title="l('sec2.title')" padding direction="v">
+                    <layout direction="v" gutter="8">
+                        <label>{{extNote}}</label>
+                        <layout gutter="8" wrap>
+                            <button type="cg" @click="onExtStatus">{{l('sec2.status')}}</button>
+                            <button @click="onExtToggle">{{l('sec2.toggle')}}</button>
+                            <button @click="onExtBucketOk">{{l('sec2.bucketOk')}}</button>
+                            <button @click="onExtBucketDeny">{{l('sec2.bucketDeny')}}</button>
+                        </layout>
+                    </layout>
+                </group>
+
+                <!-- 3. 窗口与系统托盘 -->
+                <group :title="l('sec3.title')" padding direction="v">
+                    <layout gutter="8" wrap>
+                        <button @click="onTrayUpdate">{{l('sec3.trayUpdate')}}</button>
+                        <button @click="onWindowClose">{{l('sec3.windowClose')}}</button>
+                        <button @click="onNotify">{{l('sec3.notify')}}</button>
+                        <button @click="onDialog">{{l('sec3.dialog')}}</button>
+                        <button @click="onClipboard">{{l('sec3.clipboard')}}</button>
+                        <button @click="onCheckUpdate">{{l('sec3.checkUpdate')}}</button>
+                        <button type="danger" @click="onQuit">{{l('sec3.quit')}}</button>
+                    </layout>
+                </group>
+
+                <!-- 4. 本地 IO 与隐式授权 -->
+                <group :title="l('sec4.title')" padding direction="v">
+                    <layout gutter="8" wrap>
+                        <button @click="onFsDemo">{{l('sec4.fsDemo')}}</button>
+                        <button @click="onFsWatch">{{watchId ? l('sec4.watchStop') : l('sec4.watchStart')}}</button>
+                        <button @click="onPickAndRead">{{l('sec4.pickAndRead')}}</button>
+                    </layout>
+                </group>
+
+                <!-- 5. SQLite 与 Storage -->
+                <group :title="l('sec5.title')" padding direction="v">
+                    <layout gutter="8" wrap>
+                        <button type="cg" @click="onDbDemo">{{l('sec5.dbDemo')}}</button>
+                        <button @click="onStorageDemo">{{l('sec5.storageDemo')}}</button>
+                    </layout>
+                </group>
+
+                <!-- 6. 网络、MCP 与 ClickGo Shared Command -->
+                <group :title="l('sec6.title')" padding direction="v">
+                    <layout gutter="8" wrap>
+                        <button @click="onTcpDemo">{{l('sec6.tcpDemo')}}</button>
+                        <button @click="onMcpInfo">{{l('sec6.mcpInfo')}}</button>
+                        <button @click="onMcpCall">{{l('sec6.mcpCall')}}</button>
+                        <button @click="onCounterAdd">{{l('sec6.counterAdd', [String(counter)])}}</button>
+                    </layout>
+                </group>
+            </layout>
+        </flow>
+
+        <!-- 右侧实时日志 -->
+        <group :title="l('log.title')" padding direction="v" style="flex: 0.8; height: 100%;">
+            <layout direction="v" gutter="8" style="flex: 1; height: 100%;">
+                <layout gutter="8" align-v="center">
+                    <label style="flex: 1;">{{l('log.session', [roleLabel])}}</label>
+                    <button size="s" @click="clearLog">{{l('log.clear')}}</button>
+                </layout>
+                <text :model-value="logText" readonly type="multi" auto-bottom dir="ltr" style="flex: 1; height: 0;"></text>
+            </layout>
+        </group>
+    </layout>
+</form>
