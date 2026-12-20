@@ -53,7 +53,8 @@ impl NativeServices {
             manifest.update.clone(),
             manifest.version.clone(),
             app_data_dir.clone(),
-        );
+        )
+        .with_app_file(manifest.app.clone());
         let sessions = SessionManager::new(manifest, vars)?;
 
         Ok(Self {

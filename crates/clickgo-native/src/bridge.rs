@@ -12,6 +12,7 @@ use clickgo_native_core::manifest::TrayMenuItemConfig;
 use clickgo_native_core::net::http::{HttpRequestOptions, UrlValidator};
 use clickgo_native_core::permission::PermissionRule;
 use clickgo_native_core::session::{AuthGuard, HandleKind};
+use clickgo_native_core::update::InstallAction;
 use clickgo_native_core::watch::WatchOptions;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1419,25 +1420,36 @@ async fn dispatch(
         "update.install" => {
             auth.check("update.control")?;
             let host_cb = host.clone();
-            let (state, installer_path) = host.services.update.prepare_install(move |st| {
+            let (state, install_action) = host.services.update.prepare_install(move |st| {
                 host_cb.emit_event("update.state", &serde_json::to_value(st).unwrap());
             });
-            if let Some(path) = installer_path {
+            if let Some(action) = install_action {
                 let host_install = host.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                    let open_res = host_install
-                        .app
-                        .opener()
-                        .open_path(path.to_string_lossy().into_owned(), None::<&str>);
-                    if open_res.is_err() {
-                        let host_fail = host_install.clone();
-                        host_install.services.update.mark_install_failed(move |st| {
-                            host_fail.emit_event("update.state", &serde_json::to_value(st).unwrap());
-                        });
-                        return;
+                    match action {
+                        InstallAction::LaunchInstaller(path) => {
+                            let open_res = host_install
+                                .app
+                                .opener()
+                                .open_path(path.to_string_lossy().into_owned(), None::<&str>);
+                            if open_res.is_err() {
+                                let host_fail = host_install.clone();
+                                host_install.services.update.mark_install_failed(move |st| {
+                                    host_fail.emit_event("update.state", &serde_json::to_value(st).unwrap());
+                                });
+                                return;
+                            }
+                            host_install.quit();
+                        }
+                        InstallAction::ReloadHotCga(_) => {
+                            let leaked = host_install.services.sessions.clear_webview_sessions();
+                            host_install.services.release_handles(leaked);
+                            if let Some(win) = host_install.app.get_webview_window(MAIN_WINDOW_LABEL) {
+                                let _ = win.eval("window.location.reload()");
+                            }
+                        }
                     }
-                    host_install.quit();
                 });
             }
             Ok(serde_json::to_value(state).unwrap())

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,9 @@ pub struct UpdateState {
     pub current_version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// `"app"` for full desktop installer update, `"cga"` for hot `.cga` bundle update.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<UpdateProgress>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -35,10 +39,19 @@ pub struct UpdateState {
     pub error_code: Option<String>,
 }
 
-/// Expected JSON update feed returned by `manifest.update.endpoint`.
+/// Per-platform installer artifact inside a multi-platform `latest.json`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateFeed {
+pub struct PlatformArtifact {
+    pub url: String,
+    pub sha256: String,
+}
+
+/// Optional `.cga` hot-update entry inside `latest.json` (replaces only the frontend `.cga`
+/// via an overlay under `<appDataDir>/hot-update/` without touching the install directory).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CgaUpdateFeed {
     pub version: String,
     pub url: String,
     pub sha256: String,
@@ -46,20 +59,87 @@ pub struct UpdateFeed {
     pub notes: Option<String>,
 }
 
+/// Expected JSON update feed returned by `manifest.update.endpoint`.
+/// Supports:
+/// - Multi-platform `platforms["win-x64" | "win-arm64" | "mac-arm64" | "mac-x64" | "linux-x64" | "linux-arm64"]`
+/// - Single-platform top-level `url` + `sha256`
+/// - Optional `.cga` hot-update block (`cga`)
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateFeed {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub platforms: HashMap<String, PlatformArtifact>,
+    #[serde(default)]
+    pub cga: Option<CgaUpdateFeed>,
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+/// Metadata persisted alongside an activated `.cga` hot update in `<appDataDir>/hot-update/meta.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotUpdateMeta {
+    pub version: String,
+    pub sha256: String,
+    pub app_file: String,
+    pub file_name: String,
+}
+
+/// Action returned by `UpdateManager::prepare_install` instructing the Tauri host how to finish installation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallAction {
+    /// Launch a verified OS installer and gracefully quit the host process.
+    LaunchInstaller(PathBuf),
+    /// A verified `.cga` hot update has been activated in `<appDataDir>/hot-update/`; reload the WebView.
+    ReloadHotCga(PathBuf),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingKind {
+    App,
+    Cga,
+}
+
+impl PendingKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::App => "app",
+            Self::Cga => "cga",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingUpdate {
+    kind: PendingKind,
+    version: String,
+    url: String,
+    sha256: String,
+}
+
 #[derive(Clone)]
 struct InnerState {
     public: UpdateState,
-    pending_feed: Option<UpdateFeed>,
+    pending: Option<PendingUpdate>,
     downloaded_file: Option<PathBuf>,
     in_flight_check: bool,
     in_flight_download: bool,
 }
 
-/// Software-level update coordinator with integrity verification (SHA-256) and concurrency guards.
+/// Software-level update coordinator supporting multi-platform `latest.json`, `{platform}`/`{arch}`
+/// endpoint templates, SHA-256 verification, and atomic `.cga` hot-update overlays.
 #[derive(Clone)]
 pub struct UpdateManager {
     config: UpdateConfig,
     current_version: String,
+    app_file: String,
+    app_data_dir: PathBuf,
     updates_dir: PathBuf,
     client: reqwest::Client,
     inner: Arc<Mutex<InnerState>>,
@@ -73,6 +153,7 @@ impl UpdateManager {
                 status: "disabled".into(),
                 current_version: current_version.clone(),
                 version: None,
+                kind: None,
                 progress: None,
                 reason: Some(reason.into()),
                 error_code: None,
@@ -81,6 +162,7 @@ impl UpdateManager {
                 status: "idle".into(),
                 current_version: current_version.clone(),
                 version: None,
+                kind: None,
                 progress: None,
                 reason: None,
                 error_code: None,
@@ -94,11 +176,13 @@ impl UpdateManager {
         Self {
             config,
             current_version,
+            app_file: "app.cga".into(),
             updates_dir: app_data_dir.join("updates"),
+            app_data_dir,
             client,
             inner: Arc::new(Mutex::new(InnerState {
                 public: initial,
-                pending_feed: None,
+                pending: None,
                 downloaded_file: None,
                 in_flight_check: false,
                 in_flight_download: false,
@@ -106,12 +190,29 @@ impl UpdateManager {
         }
     }
 
+    /// Set the relative `.cga` filename from `manifest.app` (defaults to `"app.cga"`).
+    pub fn with_app_file(mut self, app_file: String) -> Self {
+        let cleaned = app_file.trim_start_matches('/').trim().to_string();
+        if !cleaned.is_empty() {
+            self.app_file = cleaned;
+        }
+        self
+    }
+
     /// Return the current public update state snapshot.
     pub fn state(&self) -> UpdateState {
         self.inner.lock().unwrap().public.clone()
     }
 
-    /// Check the configured trusted update feed for a newer version.
+    /// Effective `.cga` version currently running (`max(bundled_app_version, active_hot_cga_version)`).
+    fn effective_cga_version(&self) -> String {
+        if let Some(meta) = read_active_hot_meta(&self.app_data_dir, &self.current_version, &self.app_file) {
+            return meta.version;
+        }
+        self.current_version.clone()
+    }
+
+    /// Check the configured trusted update feed for a newer desktop package or `.cga` hot update.
     pub async fn check<F>(&self, on_state: F) -> UpdateState
     where
         F: Fn(&UpdateState) + Send + Sync + 'static,
@@ -121,7 +222,7 @@ impl UpdateManager {
             on_state(&st);
             return st;
         }
-        let Some(endpoint) = self
+        let Some(raw_endpoint) = self
             .config
             .endpoint
             .as_ref()
@@ -144,6 +245,7 @@ impl UpdateManager {
                 status: "checking".into(),
                 current_version: self.current_version.clone(),
                 version: None,
+                kind: None,
                 progress: None,
                 reason: None,
                 error_code: None,
@@ -151,7 +253,10 @@ impl UpdateManager {
             on_state(&guard.public);
         }
 
+        let endpoint = expand_endpoint_template(&raw_endpoint);
         let allow_dev = self.config.allow_in_dev;
+        let current_app_ver = self.current_version.clone();
+        let current_cga_ver = self.effective_cga_version();
         let result = async {
             let endpoint_url = validate_update_url(&endpoint, allow_dev)?;
             let resp = self.client.get(endpoint_url).send().await.map_err(|_| ())?;
@@ -160,52 +265,47 @@ impl UpdateManager {
             }
             validate_update_url(resp.url().as_str(), allow_dev)?;
             let feed: UpdateFeed = resp.json().await.map_err(|_| ())?;
-            if feed.version.trim().is_empty()
-                || feed.url.trim().is_empty()
-                || feed.sha256.trim().len() != 64
-            {
-                return Err(());
-            }
-            validate_update_url(&feed.url, allow_dev)?;
-            extract_safe_installer_ext(&feed.url)?;
-            Ok(feed)
+            select_pending_update(&feed, &current_app_ver, &current_cga_ver, allow_dev)
         }
         .await;
 
         let mut guard = self.inner.lock().unwrap();
         guard.in_flight_check = false;
         match result {
-            Ok(feed) => {
-                if is_newer_version(&self.current_version, &feed.version) {
-                    let version = feed.version.clone();
-                    guard.pending_feed = Some(feed);
-                    guard.downloaded_file = None;
-                    guard.public = UpdateState {
-                        status: "available".into(),
-                        current_version: self.current_version.clone(),
-                        version: Some(version),
-                        progress: None,
-                        reason: None,
-                        error_code: None,
-                    };
-                } else {
-                    guard.pending_feed = None;
-                    guard.downloaded_file = None;
-                    guard.public = UpdateState {
-                        status: "up-to-date".into(),
-                        current_version: self.current_version.clone(),
-                        version: None,
-                        progress: None,
-                        reason: None,
-                        error_code: None,
-                    };
-                }
+            Ok(Some(pending)) => {
+                let version = pending.version.clone();
+                let kind = pending.kind.as_str().to_string();
+                guard.pending = Some(pending);
+                guard.downloaded_file = None;
+                guard.public = UpdateState {
+                    status: "available".into(),
+                    current_version: self.current_version.clone(),
+                    version: Some(version),
+                    kind: Some(kind),
+                    progress: None,
+                    reason: None,
+                    error_code: None,
+                };
+            }
+            Ok(None) => {
+                guard.pending = None;
+                guard.downloaded_file = None;
+                guard.public = UpdateState {
+                    status: "up-to-date".into(),
+                    current_version: self.current_version.clone(),
+                    version: None,
+                    kind: None,
+                    progress: None,
+                    reason: None,
+                    error_code: None,
+                };
             }
             Err(()) => {
                 guard.public = UpdateState {
                     status: "error".into(),
                     current_version: self.current_version.clone(),
                     version: None,
+                    kind: None,
                     progress: None,
                     reason: None,
                     error_code: Some("check-failed".into()),
@@ -218,7 +318,7 @@ impl UpdateManager {
         snapshot
     }
 
-    /// Download the previously discovered update package and verify its SHA-256 digest.
+    /// Download the previously discovered update package (installer or `.cga`) and verify its SHA-256 digest.
     pub async fn download<F>(&self, on_state: F) -> UpdateState
     where
         F: Fn(&UpdateState) + Send + Sync + 'static,
@@ -229,16 +329,17 @@ impl UpdateManager {
             return st;
         }
 
-        let feed = {
+        let pending = {
             let mut guard = self.inner.lock().unwrap();
             if guard.in_flight_download || guard.public.status == "downloaded" || guard.public.status == "restarting" {
                 return guard.public.clone();
             }
-            let Some(feed) = guard.pending_feed.clone() else {
+            let Some(pending) = guard.pending.clone() else {
                 guard.public = UpdateState {
                     status: "error".into(),
                     current_version: self.current_version.clone(),
                     version: None,
+                    kind: None,
                     progress: None,
                     reason: None,
                     error_code: Some("not-ready".into()),
@@ -252,7 +353,8 @@ impl UpdateManager {
             guard.public = UpdateState {
                 status: "downloading".into(),
                 current_version: self.current_version.clone(),
-                version: Some(feed.version.clone()),
+                version: Some(pending.version.clone()),
+                kind: Some(pending.kind.as_str().to_string()),
                 progress: Some(UpdateProgress {
                     percent: 0.0,
                     transferred: 0,
@@ -263,10 +365,10 @@ impl UpdateManager {
                 error_code: None,
             };
             on_state(&guard.public);
-            feed
+            pending
         };
 
-        let download_result = self.download_and_verify(&feed, &on_state).await;
+        let download_result = self.download_and_verify(&pending, &on_state).await;
 
         let mut guard = self.inner.lock().unwrap();
         guard.in_flight_download = false;
@@ -276,7 +378,8 @@ impl UpdateManager {
                 guard.public = UpdateState {
                     status: "downloaded".into(),
                     current_version: self.current_version.clone(),
-                    version: Some(feed.version),
+                    version: Some(pending.version),
+                    kind: Some(pending.kind.as_str().to_string()),
                     progress: None,
                     reason: None,
                     error_code: None,
@@ -287,7 +390,8 @@ impl UpdateManager {
                 guard.public = UpdateState {
                     status: "error".into(),
                     current_version: self.current_version.clone(),
-                    version: Some(feed.version),
+                    version: Some(pending.version),
+                    kind: Some(pending.kind.as_str().to_string()),
                     progress: None,
                     reason: None,
                     error_code: Some("download-failed".into()),
@@ -300,7 +404,7 @@ impl UpdateManager {
         snapshot
     }
 
-    async fn download_and_verify<F>(&self, feed: &UpdateFeed, on_state: &F) -> Result<PathBuf, ()>
+    async fn download_and_verify<F>(&self, pending: &PendingUpdate, on_state: &F) -> Result<PathBuf, ()>
     where
         F: Fn(&UpdateState),
     {
@@ -309,15 +413,22 @@ impl UpdateManager {
             .map_err(|_| ())?;
 
         let allow_dev = self.config.allow_in_dev;
-        let download_url = validate_update_url(&feed.url, allow_dev)?;
-        let ext = extract_safe_installer_ext(&feed.url)?;
-        let safe_ver: String = feed
+        let download_url = validate_update_url(&pending.url, allow_dev)?;
+        let ext = match pending.kind {
+            PendingKind::App => extract_safe_installer_ext(&pending.url)?,
+            PendingKind::Cga => extract_cga_ext(&pending.url)?,
+        };
+        let safe_ver: String = pending
             .version
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
             .collect();
-        let target_path = self.updates_dir.join(format!("update-{safe_ver}.{ext}"));
-        let temp_path = self.updates_dir.join(format!("update-{safe_ver}.{ext}.part"));
+        let prefix = match pending.kind {
+            PendingKind::App => "update",
+            PendingKind::Cga => "cga",
+        };
+        let target_path = self.updates_dir.join(format!("{prefix}-{safe_ver}.{ext}"));
+        let temp_path = self.updates_dir.join(format!("{prefix}-{safe_ver}.{ext}.part"));
 
         let resp = self.client.get(download_url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
@@ -377,7 +488,7 @@ impl UpdateManager {
         drop(file);
 
         let actual_sha = hex::encode(hasher.finalize());
-        if !actual_sha.eq_ignore_ascii_case(feed.sha256.trim()) {
+        if !actual_sha.eq_ignore_ascii_case(pending.sha256.trim()) {
             let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(());
         }
@@ -389,8 +500,10 @@ impl UpdateManager {
         Ok(target_path)
     }
 
-    /// Transition from `downloaded` to `restarting` and return the verified local installer path.
-    pub fn prepare_install<F>(&self, on_state: F) -> (UpdateState, Option<PathBuf>)
+    /// Transition from `downloaded` to `restarting` and return the host install action:
+    /// - Full app update -> `InstallAction::LaunchInstaller(path)`
+    /// - `.cga` hot update -> atomically activates `<appDataDir>/hot-update/` and returns `InstallAction::ReloadHotCga(path)`
+    pub fn prepare_install<F>(&self, on_state: F) -> (UpdateState, Option<InstallAction>)
     where
         F: Fn(&UpdateState),
     {
@@ -401,17 +514,22 @@ impl UpdateManager {
         }
 
         let mut guard = self.inner.lock().unwrap();
-        let ready_path = if guard.public.status == "downloaded" {
-            guard.downloaded_file.clone().filter(|p| p.exists())
+        let ready = if guard.public.status == "downloaded" {
+            guard
+                .downloaded_file
+                .clone()
+                .filter(|p| p.exists())
+                .zip(guard.pending.clone())
         } else {
             None
         };
 
-        let Some(path) = ready_path else {
+        let Some((path, pending)) = ready else {
             guard.public = UpdateState {
                 status: "error".into(),
                 current_version: self.current_version.clone(),
                 version: guard.public.version.clone(),
+                kind: guard.public.kind.clone(),
                 progress: None,
                 reason: None,
                 error_code: Some("not-ready".into()),
@@ -422,10 +540,35 @@ impl UpdateManager {
             return (st, None);
         };
 
+        let action = match pending.kind {
+            PendingKind::App => InstallAction::LaunchInstaller(path),
+            PendingKind::Cga => {
+                match activate_hot_cga(&self.app_data_dir, &self.app_file, &pending, &path) {
+                    Ok(active_path) => InstallAction::ReloadHotCga(active_path),
+                    Err(()) => {
+                        guard.public = UpdateState {
+                            status: "error".into(),
+                            current_version: self.current_version.clone(),
+                            version: Some(pending.version),
+                            kind: Some("cga".into()),
+                            progress: None,
+                            reason: None,
+                            error_code: Some("install-failed".into()),
+                        };
+                        let st = guard.public.clone();
+                        drop(guard);
+                        on_state(&st);
+                        return (st, None);
+                    }
+                }
+            }
+        };
+
         guard.public = UpdateState {
             status: "restarting".into(),
             current_version: self.current_version.clone(),
-            version: guard.public.version.clone(),
+            version: Some(pending.version),
+            kind: Some(pending.kind.as_str().to_string()),
             progress: None,
             reason: None,
             error_code: None,
@@ -433,7 +576,7 @@ impl UpdateManager {
         let st = guard.public.clone();
         drop(guard);
         on_state(&st);
-        (st, Some(path))
+        (st, Some(action))
     }
 
     /// Report an asynchronous install launch failure and revert from `restarting`.
@@ -446,6 +589,7 @@ impl UpdateManager {
             status: "error".into(),
             current_version: self.current_version.clone(),
             version: guard.public.version.clone(),
+            kind: guard.public.kind.clone(),
             progress: None,
             reason: None,
             error_code: Some("install-failed".into()),
@@ -462,12 +606,182 @@ impl UpdateManager {
             status: "disabled".into(),
             current_version: self.current_version.clone(),
             version: None,
+            kind: None,
             progress: None,
             reason: Some(reason.into()),
             error_code: None,
         };
         guard.public.clone()
     }
+}
+
+/// Canonical `(platform, arch)` pair matching `clickgo-compiler` & GitHub Releases naming:
+/// `("win" | "mac" | "linux", "x64" | "arm64")`.
+pub fn current_platform_arch() -> (&'static str, &'static str) {
+    let platform = match std::env::consts::OS {
+        "windows" => "win",
+        "macos" => "mac",
+        _ => "linux",
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    (platform, arch)
+}
+
+/// Expand `{platform}` and `{arch}` placeholders in `manifest.update.endpoint`.
+pub fn expand_endpoint_template(endpoint: &str) -> String {
+    let (platform, arch) = current_platform_arch();
+    endpoint
+        .replace("{platform}", platform)
+        .replace("{arch}", arch)
+}
+
+/// Resolve an activated `.cga` hot-update file under `<appDataDir>/hot-update/` if present
+/// and strictly newer than `bundled_app_version` (preventing stale hot updates from overriding
+/// a freshly reinstalled newer desktop application).
+pub fn resolve_active_hot_cga(
+    app_data_dir: &Path,
+    bundled_app_version: &str,
+    app_file: &str,
+) -> Option<PathBuf> {
+    let meta = read_active_hot_meta(app_data_dir, bundled_app_version, app_file)?;
+    let target = app_data_dir.join("hot-update").join(&meta.file_name);
+    target.is_file().then_some(target)
+}
+
+fn read_active_hot_meta(
+    app_data_dir: &Path,
+    bundled_app_version: &str,
+    app_file: &str,
+) -> Option<HotUpdateMeta> {
+    let meta_path = app_data_dir.join("hot-update").join("meta.json");
+    let raw = std::fs::read_to_string(meta_path).ok()?;
+    let meta: HotUpdateMeta = serde_json::from_str(&raw).ok()?;
+    let norm_meta = meta.app_file.trim_start_matches('/');
+    let norm_req = app_file.trim_start_matches('/');
+    if norm_meta != norm_req {
+        return None;
+    }
+    if meta.file_name.contains(['/', '\\']) || meta.file_name.is_empty() {
+        return None;
+    }
+    if !is_newer_version(bundled_app_version, &meta.version) {
+        return None;
+    }
+    Some(meta)
+}
+
+fn activate_hot_cga(
+    app_data_dir: &Path,
+    app_file: &str,
+    pending: &PendingUpdate,
+    staged_cga: &Path,
+) -> Result<PathBuf, ()> {
+    let hot_dir = app_data_dir.join("hot-update");
+    std::fs::create_dir_all(&hot_dir).map_err(|_| ())?;
+    let file_name = "app.cga".to_string();
+    let dest_cga = hot_dir.join(&file_name);
+    let tmp_cga = hot_dir.join(format!("app.cga.tmp.{}", uuid::Uuid::new_v4().simple()));
+    std::fs::copy(staged_cga, &tmp_cga).map_err(|_| ())?;
+    if std::fs::rename(&tmp_cga, &dest_cga).is_err() {
+        let _ = std::fs::remove_file(&tmp_cga);
+        return Err(());
+    }
+
+    let meta = HotUpdateMeta {
+        version: pending.version.clone(),
+        sha256: pending.sha256.clone(),
+        app_file: app_file.trim_start_matches('/').to_string(),
+        file_name,
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|_| ())?;
+    let meta_path = hot_dir.join("meta.json");
+    let tmp_meta = hot_dir.join(format!("meta.json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    if std::fs::write(&tmp_meta, meta_bytes).is_err() {
+        let _ = std::fs::remove_file(&tmp_meta);
+        return Err(());
+    }
+    if std::fs::rename(&tmp_meta, &meta_path).is_err() {
+        let _ = std::fs::remove_file(&tmp_meta);
+        return Err(());
+    }
+    Ok(dest_cga)
+}
+
+fn select_pending_update(
+    feed: &UpdateFeed,
+    current_app_ver: &str,
+    current_cga_ver: &str,
+    allow_dev: bool,
+) -> Result<Option<PendingUpdate>, ()> {
+    let (platform, arch) = current_platform_arch();
+    let platform_key = format!("{platform}-{arch}");
+
+    // 1. Prefer full desktop app update if a newer version is available for this platform.
+    if let Some(app_ver) = feed.version.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && is_newer_version(current_app_ver, app_ver)
+    {
+        let artifact = feed
+            .platforms
+            .get(&platform_key)
+            .map(|p| (p.url.as_str(), p.sha256.as_str()))
+            .or(match (feed.url.as_deref(), feed.sha256.as_deref()) {
+                (Some(u), Some(s)) => Some((u, s)),
+                _ => None,
+            });
+        if let Some((url, sha)) = artifact {
+            let url = url.trim();
+            let sha = sha.trim();
+            if url.is_empty() || !is_valid_sha256(sha) {
+                return Err(());
+            }
+            validate_update_url(url, allow_dev)?;
+            extract_safe_installer_ext(url)?;
+            return Ok(Some(PendingUpdate {
+                kind: PendingKind::App,
+                version: app_ver.to_string(),
+                url: url.to_string(),
+                sha256: sha.to_string(),
+            }));
+        }
+    }
+
+    // 2. Otherwise check optional `.cga` hot update.
+    if let Some(cga) = &feed.cga {
+        let cga_ver = cga.version.trim();
+        let cga_url = cga.url.trim();
+        let cga_sha = cga.sha256.trim();
+        if !cga_ver.is_empty() && is_newer_version(current_cga_ver, cga_ver) {
+            if cga_url.is_empty() || !is_valid_sha256(cga_sha) {
+                return Err(());
+            }
+            validate_update_url(cga_url, allow_dev)?;
+            extract_cga_ext(cga_url)?;
+            return Ok(Some(PendingUpdate {
+                kind: PendingKind::Cga,
+                version: cga_ver.to_string(),
+                url: cga_url.to_string(),
+                sha256: cga_sha.to_string(),
+            }));
+        }
+    }
+
+    // Reject completely empty/malformed feed with neither app nor cga metadata.
+    let has_any_feed = feed.version.is_some()
+        || !feed.platforms.is_empty()
+        || feed.url.is_some()
+        || feed.cga.is_some();
+    if !has_any_feed {
+        return Err(());
+    }
+    Ok(None)
+}
+
+fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn validate_update_url(raw: &str, allow_in_dev: bool) -> Result<url::Url, ()> {
@@ -497,6 +811,20 @@ fn extract_safe_installer_ext(raw_url: &str) -> Result<String, ()> {
     ];
     if ALLOWED_EXTS.contains(&lower.as_str()) {
         Ok(ext.to_string())
+    } else {
+        Err(())
+    }
+}
+
+fn extract_cga_ext(raw_url: &str) -> Result<String, ()> {
+    let ext = raw_url
+        .split('?')
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
+        .ok_or(())?;
+    if ext.eq_ignore_ascii_case("cga") {
+        Ok("cga".to_string())
     } else {
         Err(())
     }
@@ -605,16 +933,25 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let pkg_url = format!("http://{addr}/pkg.AppImage");
+        let (platform, arch) = current_platform_arch();
+        let platform_key = format!("{platform}-{arch}");
         let feed_json = serde_json::json!({
             "version": "4.1.0",
-            "url": pkg_url,
-            "sha256": digest,
+            "platforms": {
+                platform_key: {
+                    "url": pkg_url,
+                    "sha256": digest,
+                }
+            }
         })
         .to_string();
 
         let payload_clone = payload.clone();
         let app = Router::new()
-            .route("/feed.json", get(move || async move { feed_json.clone() }))
+            .route(
+                &format!("/feed-{platform}-{arch}.json"),
+                get(move || async move { feed_json.clone() }),
+            )
             .route("/pkg.AppImage", get(move || async move { payload_clone.clone() }));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -622,7 +959,7 @@ mod tests {
 
         let cfg = UpdateConfig {
             enabled: true,
-            endpoint: Some(format!("http://{addr}/feed.json")),
+            endpoint: Some(format!("http://{addr}/feed-{{platform}}-{{arch}}.json")),
             portable: false,
             allow_in_dev: true,
         };
@@ -630,15 +967,93 @@ mod tests {
 
         let checked = mgr.check(|_| {}).await;
         assert_eq!(checked.status, "available");
+        assert_eq!(checked.kind.as_deref(), Some("app"));
         assert_eq!(checked.version.as_deref(), Some("4.1.0"));
 
         let downloaded = mgr.download(|_| {}).await;
         assert_eq!(downloaded.status, "downloaded");
+        assert_eq!(downloaded.kind.as_deref(), Some("app"));
 
-        let (restarting, file) = mgr.prepare_install(|_| {});
+        let (restarting, action) = mgr.prepare_install(|_| {});
         assert_eq!(restarting.status, "restarting");
-        let file = file.expect("verified installer path");
+        let Some(InstallAction::LaunchInstaller(file)) = action else {
+            panic!("expected InstallAction::LaunchInstaller");
+        };
         assert_eq!(std::fs::read(&file).unwrap(), payload);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cga_hot_update_activates_overlay_and_respects_anti_rollback() {
+        let dir = std::env::temp_dir().join(format!("cg-upd-cga-{}", uuid::Uuid::new_v4().simple()));
+        let payload = b"-CGA-hot-updated-bundle-payload".to_vec();
+        let digest = hex::encode(Sha256::digest(&payload));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed_json = serde_json::json!({
+            "version": "4.0.0",
+            "cga": {
+                "version": "4.0.5",
+                "url": format!("http://{addr}/app.cga"),
+                "sha256": digest,
+            }
+        })
+        .to_string();
+
+        let payload_clone = payload.clone();
+        let app = Router::new()
+            .route("/latest.json", get(move || async move { feed_json.clone() }))
+            .route("/app.cga", get(move || async move { payload_clone.clone() }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cfg = UpdateConfig {
+            enabled: true,
+            endpoint: Some(format!("http://{addr}/latest.json")),
+            portable: false,
+            allow_in_dev: true,
+        };
+        let mgr = UpdateManager::new(cfg, "4.0.0".into(), dir.clone()).with_app_file("app.cga".into());
+
+        let checked = mgr.check(|_| {}).await;
+        assert_eq!(checked.status, "available");
+        assert_eq!(checked.kind.as_deref(), Some("cga"));
+        assert_eq!(checked.version.as_deref(), Some("4.0.5"));
+
+        let downloaded = mgr.download(|_| {}).await;
+        assert_eq!(downloaded.status, "downloaded");
+
+        let (restarting, action) = mgr.prepare_install(|_| {});
+        assert_eq!(restarting.status, "restarting");
+        let Some(InstallAction::ReloadHotCga(active_path)) = action else {
+            panic!("expected InstallAction::ReloadHotCga");
+        };
+        assert_eq!(std::fs::read(&active_path).unwrap(), payload);
+
+        // Active hot-update overlay resolves for bundled v4.0.0, and is superseded if reinstalled as v4.1.0.
+        assert_eq!(
+            resolve_active_hot_cga(&dir, "4.0.0", "app.cga").as_deref(),
+            Some(active_path.as_path())
+        );
+        assert!(resolve_active_hot_cga(&dir, "4.1.0", "app.cga").is_none());
+
+        // Subsequent check reports up-to-date because effective cga version is already 4.0.5.
+        let mgr2 = UpdateManager::new(
+            UpdateConfig {
+                enabled: true,
+                endpoint: Some(format!("http://{addr}/latest.json")),
+                portable: false,
+                allow_in_dev: true,
+            },
+            "4.0.0".into(),
+            dir.clone(),
+        );
+        let checked_again = mgr2.check(|_| {}).await;
+        assert_eq!(checked_again.status, "up-to-date");
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -683,7 +1098,6 @@ mod tests {
 
     #[test]
     fn update_url_and_extension_hardening() {
-        // Production rejects plain HTTP (even loopback) and non-installer extensions.
         assert!(validate_update_url("https://updates.example.com/feed.json", false).is_ok());
         assert!(validate_update_url("http://updates.example.com/feed.json", false).is_err());
         assert!(validate_update_url("http://127.0.0.1:8080/feed.json", false).is_err());
@@ -695,5 +1109,7 @@ mod tests {
         assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.bat").is_err());
         assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.sh").is_err());
         assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.ps1").is_err());
+        assert!(extract_cga_ext("https://cdn.example.com/app.cga").is_ok());
+        assert!(extract_cga_ext("https://cdn.example.com/app.exe").is_err());
     }
 }

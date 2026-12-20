@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::Json;
 use clickgo_native_core::error::{NativeError, NativeResult};
 use clickgo_native_core::manifest::Manifest;
+use clickgo_native_core::update::resolve_active_hot_cga;
 
 use crate::bridge::{BridgeRequest, BridgeResponse, RegisteredCommand, invoke_bridge};
 use crate::window::HostHandle;
@@ -47,6 +48,7 @@ impl LocalServerHandle {
 #[derive(Clone)]
 struct AssetServerState {
     web_root: PathBuf,
+    app_data_dir: PathBuf,
     mounts: Arc<Vec<ProtocolMount>>,
     manifest: Manifest,
     origin: String,
@@ -60,6 +62,7 @@ struct AssetServerState {
 /// omits `index.html`, and the authenticated `/__cg_host/invoke` bridge.
 pub fn start_local_asset_server(
     web_root: PathBuf,
+    app_data_dir: PathBuf,
     mounts: Vec<ProtocolMount>,
     manifest: Manifest,
 ) -> NativeResult<LocalServerHandle> {
@@ -83,6 +86,7 @@ pub fn start_local_asset_server(
     let origin = format!("http://{addr}");
     let state = AssetServerState {
         web_root,
+        app_data_dir,
         mounts: Arc::new(mounts),
         manifest,
         origin: origin.clone(),
@@ -191,6 +195,17 @@ async fn serve_asset_http(
     }
     if rel == "__cg_default/icon.png" {
         return bytes_response(DEFAULT_ICON_PNG.to_vec(), "image/png");
+    }
+
+    // Serve activated `.cga` hot-update overlay from `<appDataDir>/hot-update/` when strictly
+    // newer than the bundled app version (never mutating the read-only install directory).
+    let app_rel = state.manifest.app.trim_start_matches('/');
+    if rel == app_rel
+        && let Some(hot_cga) =
+            resolve_active_hot_cga(&state.app_data_dir, &state.manifest.version, app_rel)
+        && let Ok(bytes) = tokio::fs::read(&hot_cga).await
+    {
+        return bytes_response(bytes, "application/octet-stream");
     }
 
     match read_asset(&state.web_root, &state.mounts, rel).await {

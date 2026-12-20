@@ -193,6 +193,7 @@ impl ClickGoApp {
             .setup(move |app| {
                 let server = protocol::start_local_asset_server(
                     web_root.clone(),
+                    services.app_data_dir.clone(),
                     mounts_server,
                     manifest.clone(),
                 )
