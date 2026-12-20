@@ -155,6 +155,42 @@
     }
     catch {}
 
+    // Reveal the initially-hidden window right after the first painted frame (without waiting
+    // for remote CDN module scripts) so Windows WebView2 never flashes a blank white screen.
+    try {
+        let revealed = false;
+        const notifyReady = () => {
+            if (revealed) {
+                return;
+            }
+            revealed = true;
+            fetch(`${__CG_ASSET_ORIGIN__}/__cg_host/window/ready`, {
+                method: 'POST',
+                headers: { 'X-CG-Host-Secret': bridgeSecret },
+            }).catch(() => {});
+        };
+        const scheduleReveal = () => {
+            requestAnimationFrame(() => requestAnimationFrame(notifyReady));
+        };
+        if (document.body && document.body.childNodes.length > 0) {
+            scheduleReveal();
+        }
+        else {
+            const obs = new MutationObserver(() => {
+                if (document.body && document.body.childNodes.length > 0) {
+                    obs.disconnect();
+                    scheduleReveal();
+                }
+            });
+            obs.observe(document.documentElement || document, { childList: true, subtree: true });
+            window.addEventListener('DOMContentLoaded', () => {
+                obs.disconnect();
+                scheduleReveal();
+            }, { once: true });
+        }
+    }
+    catch {}
+
     // Disable default browser context menu outside editable inputs so the app feels native.
     window.addEventListener('contextmenu', (event) => {
         const target = event.target;

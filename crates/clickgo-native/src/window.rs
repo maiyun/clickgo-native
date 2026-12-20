@@ -223,8 +223,15 @@ impl HostHandle {
                 .decorations(cfg.frame)
                 .resizable(init_resizable)
                 .center()
-                .visible(true)
+                // Start hidden until the first painted frame arrives via `/__cg_host/window/ready`
+                // (with a safety fallback timer) so Windows WebView2 never flashes a blank white screen.
+                .visible(false)
                 .initialization_script(&init_script);
+
+        let bg_str = cfg.background.as_deref().unwrap_or("oklch(.7 .2 43)");
+        if let Some(bg_color) = parse_css_color(bg_str) {
+            builder = builder.background_color(bg_color);
+        }
 
         if !use_builtin_splash {
             builder = builder.min_inner_size(cfg.min_width, cfg.min_height);
@@ -237,6 +244,18 @@ impl HostHandle {
         let win = builder
             .build()
             .map_err(|e| NativeError::Internal(format!("failed to create window: {e}")))?;
+
+        // Fallback reveal timer in case a custom entry page never fires the first-paint hook.
+        let app_fallback = self.app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+            if let Some(w) = app_fallback.get_webview_window(MAIN_WINDOW_LABEL)
+                && !w.is_visible().unwrap_or(true)
+            {
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        });
 
         let host_for_events = self.clone();
         let last_maximized = AtomicBool::new(false);
@@ -513,4 +532,122 @@ fn build_tray_menu(
     builder
         .build()
         .map_err(|e| NativeError::Internal(e.to_string()))
+}
+
+/// Best-effort conversion of common CSS background color notations (`#hex`, `rgb(...)`, `hsl(...)`,
+/// `oklch(...)`) into an opaque `tauri::window::Color` for native WebView surface pre-fill.
+fn parse_css_color(raw: &str) -> Option<tauri::window::Color> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 3 {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            return Some(tauri::window::Color(r, g, b, 255));
+        }
+        if hex.len() >= 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(tauri::window::Color(r, g, b, 255));
+        }
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<f64> = inner
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.trim_end_matches('%').parse::<f64>().ok())
+            .collect();
+        if parts.len() >= 3 {
+            return Some(tauri::window::Color(
+                parts[0].clamp(0.0, 255.0).round() as u8,
+                parts[1].clamp(0.0, 255.0).round() as u8,
+                parts[2].clamp(0.0, 255.0).round() as u8,
+                255,
+            ));
+        }
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix("hsl(").and_then(|v| v.strip_suffix(')')) {
+        let parts: Vec<f64> = inner
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.trim_end_matches("deg").trim_end_matches('%').parse::<f64>().ok())
+            .collect();
+        if parts.len() >= 3 {
+            let h = ((parts[0] % 360.0) + 360.0) % 360.0;
+            let sat = (parts[1] / 100.0).clamp(0.0, 1.0);
+            let light = (parts[2] / 100.0).clamp(0.0, 1.0);
+            let c = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+            let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+            let m = light - c / 2.0;
+            let (r1, g1, b1) = match h as u32 {
+                0..=59 => (c, x, 0.0),
+                60..=119 => (x, c, 0.0),
+                120..=179 => (0.0, c, x),
+                180..=239 => (0.0, x, c),
+                240..=299 => (x, 0.0, c),
+                _ => (c, 0.0, x),
+            };
+            return Some(tauri::window::Color(
+                ((r1 + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+                ((g1 + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+                ((b1 + m) * 255.0).clamp(0.0, 255.0).round() as u8,
+                255,
+            ));
+        }
+        return None;
+    }
+    if let Some(inner) = s.strip_prefix("oklch(").and_then(|v| v.strip_suffix(')')) {
+        let raw_parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if raw_parts.len() >= 3 {
+            let l = if let Some(p) = raw_parts[0].strip_suffix('%') {
+                p.parse::<f64>().ok()? / 100.0
+            } else {
+                raw_parts[0].parse::<f64>().ok()?
+            };
+            let c = raw_parts[1].parse::<f64>().ok()?;
+            let h_rad = raw_parts[2].trim_end_matches("deg").parse::<f64>().ok()?.to_radians();
+            let a = c * h_rad.cos();
+            let b_ok = c * h_rad.sin();
+            let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b_ok;
+            let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b_ok;
+            let s_ = l - 0.089_484_177_5 * a - 1.291_485_548_0 * b_ok;
+            let l3 = l_ * l_ * l_;
+            let m3 = m_ * m_ * m_;
+            let s3 = s_ * s_ * s_;
+            let to_srgb = |lin: f64| -> u8 {
+                let clamped = lin.clamp(0.0, 1.0);
+                let v = if clamped <= 0.003_130_8 {
+                    12.92 * clamped
+                } else {
+                    1.055 * clamped.powf(1.0 / 2.4) - 0.055
+                };
+                (v * 255.0).clamp(0.0, 255.0).round() as u8
+            };
+            let r = to_srgb(4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3);
+            let g = to_srgb(-1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3);
+            let b = to_srgb(-0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701_0 * s3);
+            return Some(tauri::window::Color(r, g, b, 255));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_css_splash_colors() {
+        assert_eq!(parse_css_color("#ff6600"), Some(tauri::window::Color(255, 102, 0, 255)));
+        assert_eq!(parse_css_color("#0f8"), Some(tauri::window::Color(0, 255, 136, 255)));
+        assert_eq!(parse_css_color("rgb(10, 20, 30)"), Some(tauri::window::Color(10, 20, 30, 255)));
+        assert!(parse_css_color("hsl(167, 62%, 54%)").is_some());
+        assert!(parse_css_color("oklch(.7 .2 43)").is_some());
+    }
 }

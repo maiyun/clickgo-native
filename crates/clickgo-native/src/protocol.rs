@@ -17,7 +17,8 @@ use serde_json::json;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::bridge::{BridgeRequest, BridgeResponse, RegisteredCommand, invoke_bridge};
-use crate::window::HostHandle;
+use crate::window::{HostHandle, MAIN_WINDOW_LABEL};
+use tauri::Manager;
 
 const DEFAULT_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -100,6 +101,7 @@ pub fn start_local_asset_server(
 
     let router = Router::new()
         .route("/__cg_host/invoke", post(handle_bridge_http))
+        .route("/__cg_host/window/ready", post(handle_window_ready_http))
         .route("/__cg_host/clipboard/read", post(handle_clipboard_read_http))
         .route("/__cg_host/clipboard/write", post(handle_clipboard_write_http))
         .fallback(get(serve_asset_http))
@@ -173,6 +175,24 @@ async fn handle_bridge_http(
 
     let resp = invoke_bridge(host, custom_commands, request).await;
     (StatusCode::OK, Json(resp))
+}
+
+/// Reveal the initially-hidden main window once the WebView has painted its first frame.
+async fn handle_window_ready_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<BridgeResponse>) {
+    if let Err(resp) = verify_bridge_headers(&state, &headers) {
+        return resp;
+    }
+    if let Some((host, _)) = state.bridge_target.get()
+        && let Some(win) = host.app.get_webview_window(MAIN_WINDOW_LABEL)
+        && !win.is_visible().unwrap_or(true)
+    {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    (StatusCode::OK, Json(BridgeResponse::ok(json!(true))))
 }
 
 /// Native clipboard read endpoint backing WebView `navigator.clipboard.readText()` so Windows
