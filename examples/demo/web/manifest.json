@@ -3,6 +3,9 @@
   "name": "ClickGo Native v4 Demo",
   "version": "4.0.1",
   "app": "app.cga",
+  "clickgo": {
+    "version": "9.0.0"
+  },
   "window": {
     "width": 1160,
     "height": 780,
