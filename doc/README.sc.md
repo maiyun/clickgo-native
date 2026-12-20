@@ -75,6 +75,7 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
     "build": {
         "outDir": "release",
         "icon": "./icon.png",
+        "shellVersion": "4.0.2",
         "description": "我的 ClickGo 桌面应用",
         "author": "Author <dev@example.com>",
         "categories": ["Utility"]
