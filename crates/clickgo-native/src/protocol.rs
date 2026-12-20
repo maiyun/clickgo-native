@@ -12,6 +12,9 @@ use axum::Json;
 use clickgo_native_core::error::{NativeError, NativeResult};
 use clickgo_native_core::manifest::Manifest;
 use clickgo_native_core::update::resolve_active_hot_cga;
+use serde::Deserialize;
+use serde_json::json;
+use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::bridge::{BridgeRequest, BridgeResponse, RegisteredCommand, invoke_bridge};
 use crate::window::HostHandle;
@@ -97,6 +100,8 @@ pub fn start_local_asset_server(
 
     let router = Router::new()
         .route("/__cg_host/invoke", post(handle_bridge_http))
+        .route("/__cg_host/clipboard/read", post(handle_clipboard_read_http))
+        .route("/__cg_host/clipboard/write", post(handle_clipboard_write_http))
         .fallback(get(serve_asset_http))
         .with_state(state);
 
@@ -114,26 +119,25 @@ pub fn start_local_asset_server(
     })
 }
 
-async fn handle_bridge_http(
-    State(state): State<AssetServerState>,
-    headers: HeaderMap,
-    Json(request): Json<BridgeRequest>,
-) -> (StatusCode, Json<BridgeResponse>) {
+fn verify_bridge_headers(
+    state: &AssetServerState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<BridgeResponse>)> {
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
         && !is_loopback_host(host)
     {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(BridgeResponse::err(NativeError::InvalidSession)),
-        );
+        ));
     }
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
         && origin != state.origin
     {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(BridgeResponse::err(NativeError::InvalidSession)),
-        );
+        ));
     }
 
     let valid_secret = headers
@@ -141,10 +145,21 @@ async fn handle_bridge_http(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| constant_time_eq(v.as_bytes(), state.bridge_secret.as_bytes()));
     if !valid_secret {
-        return (
+        return Err((
             StatusCode::FORBIDDEN,
             Json(BridgeResponse::err(NativeError::InvalidSession)),
-        );
+        ));
+    }
+    Ok(())
+}
+
+async fn handle_bridge_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+    Json(request): Json<BridgeRequest>,
+) -> (StatusCode, Json<BridgeResponse>) {
+    if let Err(resp) = verify_bridge_headers(&state, &headers) {
+        return resp;
     }
 
     let Some((host, custom_commands)) = state.bridge_target.get() else {
@@ -158,6 +173,79 @@ async fn handle_bridge_http(
 
     let resp = invoke_bridge(host, custom_commands, request).await;
     (StatusCode::OK, Json(resp))
+}
+
+/// Native clipboard read endpoint backing WebView `navigator.clipboard.readText()` so Windows
+/// WebView2 and macOS WKWebView never pop up browser origin permission prompts.
+/// Enforces the host manifest ceiling (`system.clipboard.read`).
+async fn handle_clipboard_read_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<BridgeResponse>) {
+    if let Err(resp) = verify_bridge_headers(&state, &headers) {
+        return resp;
+    }
+    let Some((host, _)) = state.bridge_target.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(BridgeResponse::err(NativeError::Internal(
+                "host bridge not ready".into(),
+            ))),
+        );
+    };
+    let boot = host.services.sessions.boot_token();
+    let allowed = host
+        .services
+        .sessions
+        .authenticate(&boot)
+        .and_then(|auth| auth.check("system.clipboard.read"));
+    if let Err(err) = allowed {
+        return (StatusCode::FORBIDDEN, Json(BridgeResponse::err(err)));
+    }
+    // Empty or non-text clipboard returns "" cleanly, matching Web Clipboard readText semantics.
+    let text = host.app.clipboard().read_text().unwrap_or_default();
+    (StatusCode::OK, Json(BridgeResponse::ok(json!(text))))
+}
+
+#[derive(Deserialize)]
+struct ClipboardWritePayload {
+    text: String,
+}
+
+/// Native clipboard write endpoint backing WebView `navigator.clipboard.writeText()`.
+/// Enforces the host manifest ceiling (`system.clipboard.write`).
+async fn handle_clipboard_write_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+    Json(payload): Json<ClipboardWritePayload>,
+) -> (StatusCode, Json<BridgeResponse>) {
+    if let Err(resp) = verify_bridge_headers(&state, &headers) {
+        return resp;
+    }
+    let Some((host, _)) = state.bridge_target.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(BridgeResponse::err(NativeError::Internal(
+                "host bridge not ready".into(),
+            ))),
+        );
+    };
+    let boot = host.services.sessions.boot_token();
+    let allowed = host
+        .services
+        .sessions
+        .authenticate(&boot)
+        .and_then(|auth| auth.check("system.clipboard.write"));
+    if let Err(err) = allowed {
+        return (StatusCode::FORBIDDEN, Json(BridgeResponse::err(err)));
+    }
+    match host.app.clipboard().write_text(payload.text) {
+        Ok(()) => (StatusCode::OK, Json(BridgeResponse::ok(json!(true)))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(BridgeResponse::err(NativeError::Internal(err.to_string()))),
+        ),
+    }
 }
 
 async fn serve_asset_http(

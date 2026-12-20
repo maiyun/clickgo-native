@@ -99,6 +99,62 @@
         enumerable: true,
     });
 
+    // Route WebView navigator.clipboard.{readText,writeText} to the native OS clipboard so
+    // Windows WebView2 and macOS WKWebView never pop up browser origin permission prompts.
+    try {
+        const nativeReadText = async () => {
+            const resp = await fetch(`${__CG_ASSET_ORIGIN__}/__cg_host/clipboard/read`, {
+                method: 'POST',
+                headers: { 'X-CG-Host-Secret': bridgeSecret },
+            });
+            const res = await resp.json();
+            if (res && res.ok) {
+                return typeof res.data === 'string' ? res.data : '';
+            }
+            throw new DOMException(res?.error?.message || 'Clipboard read denied', 'NotAllowedError');
+        };
+        const nativeWriteText = async (text) => {
+            const resp = await fetch(`${__CG_ASSET_ORIGIN__}/__cg_host/clipboard/write`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CG-Host-Secret': bridgeSecret,
+                },
+                body: JSON.stringify({ text: String(text ?? '') }),
+            });
+            const res = await resp.json();
+            if (res && res.ok) {
+                return;
+            }
+            throw new DOMException(res?.error?.message || 'Clipboard write denied', 'NotAllowedError');
+        };
+        if (typeof Clipboard !== 'undefined' && Clipboard.prototype) {
+            Object.defineProperty(Clipboard.prototype, 'readText', {
+                value: nativeReadText,
+                writable: true,
+                configurable: true,
+            });
+            Object.defineProperty(Clipboard.prototype, 'writeText', {
+                value: nativeWriteText,
+                writable: true,
+                configurable: true,
+            });
+        }
+        if (navigator.clipboard) {
+            Object.defineProperty(navigator.clipboard, 'readText', {
+                value: nativeReadText,
+                writable: true,
+                configurable: true,
+            });
+            Object.defineProperty(navigator.clipboard, 'writeText', {
+                value: nativeWriteText,
+                writable: true,
+                configurable: true,
+            });
+        }
+    }
+    catch {}
+
     // Disable default browser context menu outside editable inputs so the app feels native.
     window.addEventListener('contextmenu', (event) => {
         const target = event.target;
