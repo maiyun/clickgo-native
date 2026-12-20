@@ -168,8 +168,8 @@ fn main() {
 }
 ```
 
-- 当整包 `version` 高于当前软件版本时，前端调用 `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` 会自动匹配本机平台下载、校验 SHA-256 并拉起安装包。
-- 当仅 `cga.version` 更新时，宿主会下载校验新的 `.cga` 到用户数据目录并直接刷新重载，无需重新安装或修改安装目录。
+- **桌面整包更新（顶层 `version` + `platforms`）**：对比 `manifest.json` 的 `version`。只要顶层 `version` 更高且命中本机安装包，优先走整包更新（校验 SHA-256 后拉起系统安装包并退出）。
+- **纯前端 `.cga` 热更新（`cga.version` + `cga.url`）**：仅在顶层整包 `version` 保持不变、只有 `cga.version` 更高时触发。若只想热更 `.cga`，发版时保持顶层 `version` 为当前桌面壳版本、只更新 `cga` 字段即可；宿主校验 SHA-256 后写入用户数据覆盖层并刷新窗口，不修改只读安装目录。
 
 ## 运行仓库示例
 

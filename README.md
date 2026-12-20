@@ -168,8 +168,8 @@ Set `update.enabled: true` and point `update.endpoint` to an HTTPS `latest.json`
 }
 ```
 
-- When `version` is newer than the installed desktop app, `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` downloads and verifies the matching platform installer and launches it.
-- When only `cga.version` is newer, the host downloads and verifies the `.cga` bundle into the user data directory and reloads the app without reinstalling or modifying the installation directory.
+- **Full desktop package (`version` + `platforms`)**: compared against `manifest.json`'s `version`. Whenever `version` is newer and a matching platform installer exists, `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` takes precedence, verifies SHA-256, and launches the OS installer.
+- **Frontend `.cga` hot update (`cga.version` + `cga.url`)**: only triggered when the top-level desktop `version` stays unchanged and `cga.version` is newer. Keep `version` at the current desktop release and bump only `cga` when publishing a `.cga`-only hot update; the host verifies SHA-256, writes to the user data overlay, and reloads the window without modifying the installation directory.
 
 ## Running the Example
 
