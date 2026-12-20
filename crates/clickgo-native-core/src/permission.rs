@@ -178,6 +178,25 @@ impl Policy {
         Ok(())
     }
 
+    /// Returns true if the policy has an unscoped allow covering `action` and no deny rule matching `action`.
+    pub fn has_unscoped_allow_without_deny(&self, action: &str) -> bool {
+        let mut unscoped_allow = false;
+        for rule in &self.rules {
+            if !action_matches(&rule.action, action) {
+                continue;
+            }
+            match rule.effect {
+                Effect::Deny => return false,
+                Effect::Allow => {
+                    if rule.scope.is_none() {
+                        unscoped_allow = true;
+                    }
+                }
+            }
+        }
+        unscoped_allow
+    }
+
     /// Check whether an action is allowed without target-level scope validation.
     pub fn check_action(&self, action: &str) -> NativeResult<()> {
         let mut allowed = false;
@@ -294,12 +313,17 @@ impl Policy {
     }
 }
 
-/// Effective policy enforced for a `.cga` task: every check must satisfy BOTH
-/// the host ceiling policy AND the task's own granted policy.
+/// Effective policy enforced for a `.cga` task:
+/// Host Ceiling ∩ ((Pre-grant Cap ∩ Auto-granted Requested Rules) ∪ Dynamically Approved Rules ∪ User-Gesture Paths).
 #[derive(Debug, Clone)]
 pub struct EffectivePolicy {
     ceiling: Policy,
+    /// Optional cap applied strictly to `granted` (auto-granted) rules so a task can never
+    /// request a broader scope than what `manifest.pregrant` allows without interactive approval.
+    pregrant_cap: Option<Policy>,
     granted: Policy,
+    /// Rules explicitly approved at runtime via `host.permission.request` (still bounded by `ceiling`).
+    approved: Policy,
     /// Temporary single-file/dir paths explicitly chosen by the user via native picker or drop.
     user_gesture_paths: Policy,
 }
@@ -309,17 +333,32 @@ impl EffectivePolicy {
         let vars = ceiling.vars().clone();
         Self {
             ceiling,
+            pregrant_cap: None,
             granted,
+            approved: Policy::empty(vars.clone()),
             user_gesture_paths: Policy::empty(vars),
         }
     }
 
-    pub fn granted_rules(&self) -> &[PermissionRule] {
-        self.granted.rules()
+    pub fn with_pregrant_cap(ceiling: Policy, pregrant_cap: Policy, granted: Policy) -> Self {
+        let vars = ceiling.vars().clone();
+        Self {
+            ceiling,
+            pregrant_cap: Some(pregrant_cap),
+            granted,
+            approved: Policy::empty(vars.clone()),
+            user_gesture_paths: Policy::empty(vars),
+        }
+    }
+
+    pub fn granted_rules(&self) -> Vec<PermissionRule> {
+        let mut all = self.granted.rules().to_vec();
+        all.extend(self.approved.rules().iter().cloned());
+        all
     }
 
     pub fn grant(&mut self, rules: Vec<PermissionRule>) -> NativeResult<()> {
-        self.granted.extend(rules)
+        self.approved.extend(rules)
     }
 
     /// Grant temporary access to a path explicitly picked or dropped by the user.
@@ -352,6 +391,12 @@ impl EffectivePolicy {
 
     pub fn check_action(&self, action: &str) -> NativeResult<()> {
         self.ceiling.check_action(action)?;
+        if self.approved.check_action(action).is_ok() {
+            return Ok(());
+        }
+        if let Some(cap) = &self.pregrant_cap {
+            cap.check_action(action)?;
+        }
         self.granted.check_action(action)
     }
 
@@ -366,23 +411,47 @@ impl EffectivePolicy {
             return Ok(resolved);
         }
         let resolved = self.ceiling.check_path(action, path)?;
+        if self.approved.check_path(action, &resolved).is_ok() {
+            return Ok(resolved);
+        }
+        if let Some(cap) = &self.pregrant_cap {
+            cap.check_path(action, &resolved)?;
+        }
         self.granted.check_path(action, &resolved)?;
         Ok(resolved)
     }
 
     pub fn check_url(&self, action: &str, raw_url: &str) -> NativeResult<Url> {
         let parsed = self.ceiling.check_url(action, raw_url)?;
+        if self.approved.check_url(action, parsed.as_str()).is_ok() {
+            return Ok(parsed);
+        }
+        if let Some(cap) = &self.pregrant_cap {
+            cap.check_url(action, parsed.as_str())?;
+        }
         self.granted.check_url(action, parsed.as_str())?;
         Ok(parsed)
     }
 
     pub fn check_host(&self, action: &str, host: &str) -> NativeResult<()> {
         self.ceiling.check_host(action, host)?;
+        if self.approved.check_host(action, host).is_ok() {
+            return Ok(());
+        }
+        if let Some(cap) = &self.pregrant_cap {
+            cap.check_host(action, host)?;
+        }
         self.granted.check_host(action, host)
     }
 
     pub fn check_resource(&self, action: &str, resource: &str) -> NativeResult<()> {
         self.ceiling.check_resource(action, resource)?;
+        if self.approved.check_resource(action, resource).is_ok() {
+            return Ok(());
+        }
+        if let Some(cap) = &self.pregrant_cap {
+            cap.check_resource(action, resource)?;
+        }
         self.granted.check_resource(action, resource)
     }
 }

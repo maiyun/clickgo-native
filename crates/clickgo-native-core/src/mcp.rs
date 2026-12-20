@@ -137,11 +137,29 @@ async fn handle_mcp_rpc(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    // Reject DNS-rebinding Host headers and cross-origin browser requests.
+    if let Some(host) = headers.get("host").and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden host" })),
+        );
+    }
+    if let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok())
+        && !is_loopback_origin(origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden origin" })),
+        );
+    }
+
     let expected = format!("Bearer {}", state.token);
     let authorized = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == expected);
+        .is_some_and(|v| constant_time_eq(v.as_bytes(), expected.as_bytes()));
 
     if !authorized {
         return (
@@ -215,4 +233,30 @@ async fn handle_mcp_rpc(
             })),
         ),
     }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let name = trimmed.split(':').next().unwrap_or_default();
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    url::Url::parse(origin)
+        .ok()
+        .is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }

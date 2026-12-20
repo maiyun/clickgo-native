@@ -198,13 +198,26 @@ impl SessionManager {
                     }
                     PermissionRule::AllowShort(action)
                     | PermissionRule::Allow { allow: action, .. } => {
-                        if pregrant_policy.check_action(action).is_ok()
-                            || action == "root" && pregrant_policy.check_action("*").is_ok()
-                        {
-                            granted_rules.push(rule);
-                        } else if state.ceiling.check_action(action).is_ok()
-                            || action == "root" && state.ceiling.check_action("*").is_ok()
-                        {
+                        let pregrant_allows_action = pregrant_policy.check_action(action).is_ok()
+                            || action == "root" && pregrant_policy.check_action("*").is_ok();
+                        let ceiling_allows_action = state.ceiling.check_action(action).is_ok()
+                            || action == "root" && state.ceiling.check_action("*").is_ok();
+                        if pregrant_allows_action {
+                            // Even when auto-granted, `pregrant_policy` is enforced as a hard cap
+                            // on `granted_rules` so a task cannot widen a scoped pregrant rule.
+                            granted_rules.push(rule.clone());
+                            let req_is_unscoped = matches!(
+                                &rule,
+                                PermissionRule::AllowShort(_)
+                                    | PermissionRule::Allow { scope: None, .. }
+                            );
+                            if req_is_unscoped
+                                && !pregrant_policy.has_unscoped_allow_without_deny(action)
+                                && ceiling_allows_action
+                            {
+                                pending_rules.push(rule);
+                            }
+                        } else if ceiling_allows_action {
                             pending_rules.push(rule);
                         }
                         // Requests outside host ceiling are silently excluded (hard denied).
@@ -214,7 +227,8 @@ impl SessionManager {
         }
 
         let granted_policy = Policy::compile(granted_rules.clone(), state.vars.clone())?;
-        let effective = EffectivePolicy::new(state.ceiling.clone(), granted_policy);
+        let effective =
+            EffectivePolicy::with_pregrant_cap(state.ceiling.clone(), pregrant_policy, granted_policy);
         let session_token = format!("cg_{}", Uuid::new_v4().simple());
 
         state.sessions.insert(
@@ -270,7 +284,7 @@ impl SessionManager {
             .get_mut(session_token)
             .ok_or(NativeError::InvalidSession)?;
         entry.policy.grant(rules)?;
-        Ok(entry.policy.granted_rules().to_vec())
+        Ok(entry.policy.granted_rules())
     }
 
     /// Grant temporary user-gesture access to a path selected via native dialog or dropped onto the window.
@@ -418,6 +432,72 @@ mod tests {
         assert!(
             mgr.assert_owns_handle(&s2.session_token, HandleKind::Db, "db_1")
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn register_task_cannot_widen_scoped_pregrant() {
+        let vars = ScopeVars {
+            app_data: PathBuf::from("/tmp/cg-sec-appdata"),
+            documents: Some(PathBuf::from("/tmp/cg-sec-docs")),
+            downloads: Some(PathBuf::from("/tmp/cg-sec-downloads")),
+            temp: PathBuf::from("/tmp"),
+            home: Some(PathBuf::from("/tmp/cg-sec-home")),
+        };
+        let manifest: Manifest = serde_json::from_value(serde_json::json!({
+            "id": "net.maiyun.host",
+            "name": "Host",
+            "permissions": ["fs.*"],
+            "pregrant": {
+                "apps": {
+                    "net.maiyun.plugin": [
+                        {
+                            "allow": "fs.read",
+                            "scope": { "paths": ["$DOCUMENTS/**"] }
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+
+        let mgr = SessionManager::new(manifest, vars).unwrap();
+        let boot = mgr.boot_token();
+        // Plugin requests unscoped `fs.read` trying to escape its `$DOCUMENTS/**` pregrant cap.
+        let (reg, _) = mgr
+            .register_task(
+                &boot,
+                "task-plugin".into(),
+                "net.maiyun.plugin".into(),
+                vec![PermissionRule::allow("fs.read")],
+            )
+            .unwrap();
+        assert!(
+            !reg.pending.is_empty(),
+            "unscoped request wider than scoped pregrant should remain pending"
+        );
+
+        let guard = mgr.authenticate(&reg.session_token).unwrap();
+        assert!(
+            guard
+                .check_path("fs.read", Path::new("/tmp/cg-sec-docs/report.txt"))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_path("fs.read", Path::new("/etc/passwd"))
+                .is_err(),
+            "plugin must NOT escape pregrant scope by requesting unscoped fs.read"
+        );
+
+        // Once explicitly approved via runtime user prompt, ceiling still allows it.
+        mgr.grant_rules(&reg.session_token, vec![PermissionRule::allow("fs.read")])
+            .unwrap();
+        let guard_after = mgr.authenticate(&reg.session_token).unwrap();
+        assert!(
+            guard_after
+                .check_path("fs.read", Path::new("/etc/passwd"))
+                .is_ok()
         );
     }
 }

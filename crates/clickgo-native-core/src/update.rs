@@ -151,11 +151,14 @@ impl UpdateManager {
             on_state(&guard.public);
         }
 
+        let allow_dev = self.config.allow_in_dev;
         let result = async {
-            let resp = self.client.get(&endpoint).send().await.map_err(|_| ())?;
+            let endpoint_url = validate_update_url(&endpoint, allow_dev)?;
+            let resp = self.client.get(endpoint_url).send().await.map_err(|_| ())?;
             if !resp.status().is_success() {
                 return Err(());
             }
+            validate_update_url(resp.url().as_str(), allow_dev)?;
             let feed: UpdateFeed = resp.json().await.map_err(|_| ())?;
             if feed.version.trim().is_empty()
                 || feed.url.trim().is_empty()
@@ -163,6 +166,8 @@ impl UpdateManager {
             {
                 return Err(());
             }
+            validate_update_url(&feed.url, allow_dev)?;
+            extract_safe_installer_ext(&feed.url)?;
             Ok(feed)
         }
         .await;
@@ -303,14 +308,9 @@ impl UpdateManager {
             .await
             .map_err(|_| ())?;
 
-        let ext = feed
-            .url
-            .split('?')
-            .next()
-            .and_then(|s| s.rsplit('/').next())
-            .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
-            .filter(|e| e.len() <= 12 && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .unwrap_or("bin");
+        let allow_dev = self.config.allow_in_dev;
+        let download_url = validate_update_url(&feed.url, allow_dev)?;
+        let ext = extract_safe_installer_ext(&feed.url)?;
         let safe_ver: String = feed
             .version
             .chars()
@@ -319,10 +319,11 @@ impl UpdateManager {
         let target_path = self.updates_dir.join(format!("update-{safe_ver}.{ext}"));
         let temp_path = self.updates_dir.join(format!("update-{safe_ver}.{ext}.part"));
 
-        let resp = self.client.get(&feed.url).send().await.map_err(|_| ())?;
+        let resp = self.client.get(download_url).send().await.map_err(|_| ())?;
         if !resp.status().is_success() {
             return Err(());
         }
+        validate_update_url(resp.url().as_str(), allow_dev)?;
         let total = resp.content_length().unwrap_or(0);
         let mut file = tokio::fs::File::create(&temp_path).await.map_err(|_| ())?;
         let mut stream = resp.bytes_stream();
@@ -466,6 +467,38 @@ impl UpdateManager {
             error_code: None,
         };
         guard.public.clone()
+    }
+}
+
+fn validate_update_url(raw: &str, allow_in_dev: bool) -> Result<url::Url, ()> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| ())?;
+    if parsed.scheme() == "https" {
+        return Ok(parsed);
+    }
+    if allow_in_dev
+        && parsed.scheme() == "http"
+        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+    {
+        return Ok(parsed);
+    }
+    Err(())
+}
+
+fn extract_safe_installer_ext(raw_url: &str) -> Result<String, ()> {
+    let ext = raw_url
+        .split('?')
+        .next()
+        .and_then(|s| s.rsplit('/').next())
+        .and_then(|name| name.rsplit_once('.').map(|(_, e)| e))
+        .ok_or(())?;
+    let lower = ext.to_ascii_lowercase();
+    const ALLOWED_EXTS: &[&str] = &[
+        "exe", "msi", "dmg", "pkg", "deb", "rpm", "appimage", "zip", "tar", "gz",
+    ];
+    if ALLOWED_EXTS.contains(&lower.as_str()) {
+        Ok(ext.to_string())
+    } else {
+        Err(())
     }
 }
 
@@ -618,14 +651,14 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let feed_json = serde_json::json!({
             "version": "4.1.0",
-            "url": format!("http://{addr}/pkg.bin"),
+            "url": format!("http://{addr}/pkg.AppImage"),
             "sha256": "0".repeat(64),
         })
         .to_string();
 
         let app = Router::new()
             .route("/feed.json", get(move || async move { feed_json.clone() }))
-            .route("/pkg.bin", get(|| async { b"corrupted".to_vec() }));
+            .route("/pkg.AppImage", get(|| async { b"corrupted".to_vec() }));
         let server = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -646,5 +679,21 @@ mod tests {
 
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_url_and_extension_hardening() {
+        // Production rejects plain HTTP (even loopback) and non-installer extensions.
+        assert!(validate_update_url("https://updates.example.com/feed.json", false).is_ok());
+        assert!(validate_update_url("http://updates.example.com/feed.json", false).is_err());
+        assert!(validate_update_url("http://127.0.0.1:8080/feed.json", false).is_err());
+        assert!(validate_update_url("http://127.0.0.1:8080/feed.json", true).is_ok());
+        assert!(validate_update_url("http://evil.example.com/feed.json", true).is_err());
+
+        assert!(extract_safe_installer_ext("https://cdn.example.com/app.AppImage").is_ok());
+        assert!(extract_safe_installer_ext("https://cdn.example.com/setup.exe").is_ok());
+        assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.bat").is_err());
+        assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.sh").is_err());
+        assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.ps1").is_err());
     }
 }

@@ -49,6 +49,7 @@ struct AssetServerState {
     web_root: PathBuf,
     mounts: Arc<Vec<ProtocolMount>>,
     manifest: Manifest,
+    origin: String,
     asset_prefix: String,
     bridge_secret: String,
     bridge_target: BridgeTarget,
@@ -79,10 +80,12 @@ pub fn start_local_asset_server(
     );
     let bridge_target = Arc::new(OnceLock::new());
 
+    let origin = format!("http://{addr}");
     let state = AssetServerState {
         web_root,
         mounts: Arc::new(mounts),
         manifest,
+        origin: origin.clone(),
         asset_prefix: asset_prefix.clone(),
         bridge_secret: bridge_secret.clone(),
         bridge_target: Arc::clone(&bridge_target),
@@ -100,7 +103,7 @@ pub fn start_local_asset_server(
     });
 
     Ok(LocalServerHandle {
-        origin: format!("http://{addr}"),
+        origin,
         asset_prefix,
         bridge_secret,
         bridge_target,
@@ -112,10 +115,27 @@ async fn handle_bridge_http(
     headers: HeaderMap,
     Json(request): Json<BridgeRequest>,
 ) -> (StatusCode, Json<BridgeResponse>) {
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(BridgeResponse::err(NativeError::InvalidSession)),
+        );
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
+        && origin != state.origin
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(BridgeResponse::err(NativeError::InvalidSession)),
+        );
+    }
+
     let valid_secret = headers
         .get("x-cg-host-secret")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v == state.bridge_secret);
+        .is_some_and(|v| constant_time_eq(v.as_bytes(), state.bridge_secret.as_bytes()));
     if !valid_secret {
         return (
             StatusCode::FORBIDDEN,
@@ -140,6 +160,12 @@ async fn serve_asset_http(
     State(state): State<AssetServerState>,
     req: Request,
 ) -> AxumResponse {
+    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok())
+        && !is_loopback_host(host)
+    {
+        return status_response(StatusCode::FORBIDDEN, "Forbidden");
+    }
+
     let trimmed = req.uri().path().trim_start_matches('/');
     let prefix_slash = format!("{}/", state.asset_prefix);
     let entry_rel = state.manifest.entry.trim_start_matches('/');
@@ -150,6 +176,11 @@ async fn serve_asset_http(
     } else {
         return status_response(StatusCode::NOT_FOUND, "Not Found");
     };
+
+    // Never expose internal host manifest.json (permissions, update endpoints, etc.) over HTTP.
+    if is_manifest_path(rel) {
+        return status_response(StatusCode::FORBIDDEN, "Forbidden");
+    }
 
     // Built-in minimal boot script & default icon for apps without a custom index.html.
     if rel == "__cg_default/boot.js" {
@@ -230,10 +261,33 @@ fn bytes_response(bytes: Vec<u8>, mime: &str) -> AxumResponse {
         resp.headers_mut().insert(header::CONTENT_TYPE, val);
     }
     resp.headers_mut()
-        .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
-    resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     resp
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.starts_with(':');
+    }
+    let name = trimmed.split(':').next().unwrap_or_default();
+    matches!(name, "127.0.0.1" | "localhost")
+}
+
+fn is_manifest_path(rel: &str) -> bool {
+    let trimmed = rel.trim_start_matches("./").trim_start_matches('/');
+    trimmed.eq_ignore_ascii_case("manifest.json")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn status_response(code: StatusCode, text: &str) -> AxumResponse {

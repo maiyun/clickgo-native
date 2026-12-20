@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -67,6 +69,10 @@ impl DbManager {
             Connection::open(path)
         }
         .map_err(|e| NativeError::Database(e.to_string()))?;
+
+        // Harden SQLite against cross-database / arbitrary-file escape via ATTACH (load_extension is disabled at compile time).
+        conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0);
+        let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
 
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "foreign_keys", "ON");
@@ -242,6 +248,20 @@ mod tests {
         assert_eq!(res.rows.len(), 1);
         assert_eq!(res.rows[0]["path"], Value::from("/docs/a.md"));
 
+        assert!(mgr.close(&handle));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sqlite_blocks_attach_database_escape() {
+        let dir = std::env::temp_dir().join(format!("cg-db-sec-{}", uuid::Uuid::new_v4().simple()));
+        let mgr = DbManager::new(dir.clone());
+        let handle = mgr.open_app_db("net.maiyun.plugin", "main").unwrap();
+        let target = dir.join("escaped.sqlite");
+        let sql = format!("ATTACH DATABASE '{}' AS escaped", target.display());
+        let res = mgr.execute(&handle, sql, vec![]).await;
+        assert!(res.is_err(), "ATTACH DATABASE must be blocked");
+        assert!(!target.exists(), "ATTACH must not create external files");
         assert!(mgr.close(&handle));
         let _ = std::fs::remove_dir_all(&dir);
     }

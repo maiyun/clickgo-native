@@ -6,14 +6,20 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::StreamExt;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use reqwest::{Client, Method};
+use reqwest::header::{AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION, PROXY_AUTHORIZATION};
+use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
+use url::Url;
 use uuid::Uuid;
 
 use crate::error::{NativeError, NativeResult};
+
+/// Optional callback invoked before each HTTP request and every redirect hop to enforce URL scopes.
+pub type UrlValidator = Arc<dyn Fn(&Url) -> NativeResult<()> + Send + Sync>;
+
+const MAX_REDIRECTS: usize = 10;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -95,6 +101,7 @@ impl HttpManager {
     pub fn new() -> Self {
         let client = Client::builder()
             .user_agent(format!("ClickGoNative/{}", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build reqwest client");
         Self {
@@ -109,29 +116,75 @@ impl HttpManager {
 
     /// Perform an HTTP request directly from Rust (bypasses WebView CORS restrictions).
     pub async fn request(&self, opts: HttpRequestOptions) -> NativeResult<HttpResponseData> {
-        let method = Method::from_bytes(opts.method.trim().to_uppercase().as_bytes())
+        self.request_checked(opts, None).await
+    }
+
+    /// Perform an HTTP request while re-validating every redirect hop with `validator`.
+    pub async fn request_checked(
+        &self,
+        opts: HttpRequestOptions,
+        validator: Option<UrlValidator>,
+    ) -> NativeResult<HttpResponseData> {
+        let mut method = Method::from_bytes(opts.method.trim().to_uppercase().as_bytes())
             .map_err(|e| NativeError::InvalidParam(format!("invalid HTTP method: {e}")))?;
-        let headers = build_headers(&opts.headers)?;
+        let mut headers = build_headers(&opts.headers)?;
+        let mut body_bytes = if let Some(b64) = opts.body_base64 {
+            Some(
+                BASE64
+                    .decode(b64)
+                    .map_err(|e| NativeError::InvalidParam(format!("invalid bodyBase64: {e}")))?,
+            )
+        } else {
+            opts.body.map(String::into_bytes)
+        };
 
-        let mut req = self
-            .client
-            .request(method, &opts.url)
-            .headers(headers)
-            .timeout(Duration::from_millis(opts.timeout_ms));
+        let mut current_url = parse_http_url(&opts.url)?;
+        let timeout = Duration::from_millis(opts.timeout_ms);
+        let resp = {
+            let mut hops = 0usize;
+            loop {
+                if let Some(check) = &validator {
+                    check(&current_url)?;
+                }
+                let mut req = self
+                    .client
+                    .request(method.clone(), current_url.clone())
+                    .headers(headers.clone())
+                    .timeout(timeout);
+                if let Some(bytes) = &body_bytes {
+                    req = req.body(bytes.clone());
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .map_err(|e| NativeError::Network(e.to_string()))?;
 
-        if let Some(b64) = opts.body_base64 {
-            let bytes = BASE64
-                .decode(b64)
-                .map_err(|e| NativeError::InvalidParam(format!("invalid bodyBase64: {e}")))?;
-            req = req.body(bytes);
-        } else if let Some(text) = opts.body {
-            req = req.body(text);
-        }
-
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| NativeError::Network(e.to_string()))?;
+                if is_redirect_status(resp.status())
+                    && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+                {
+                    if hops >= MAX_REDIRECTS {
+                        return Err(NativeError::Network("too many HTTP redirects".into()));
+                    }
+                    let next_url = resolve_redirect_url(&current_url, loc)?;
+                    if next_url.origin() != current_url.origin() {
+                        strip_sensitive_headers(&mut headers);
+                    }
+                    if resp.status() == StatusCode::SEE_OTHER
+                        || (matches!(
+                            resp.status(),
+                            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND
+                        ) && method == Method::POST)
+                    {
+                        method = Method::GET;
+                        body_bytes = None;
+                    }
+                    current_url = next_url;
+                    hops += 1;
+                    continue;
+                }
+                break resp;
+            }
+        };
 
         let status = resp.status().as_u16();
         let ok = resp.status().is_success();
@@ -175,6 +228,22 @@ impl HttpManager {
     where
         F: Fn(TransferProgress) + Send + Sync + 'static,
     {
+        self.download_file_checked(url, dest, headers, None, on_progress)
+            .await
+    }
+
+    /// Stream-download a remote URL to disk while re-validating every redirect hop with `validator`.
+    pub async fn download_file_checked<F>(
+        &self,
+        url: String,
+        dest: PathBuf,
+        headers: HashMap<String, String>,
+        validator: Option<UrlValidator>,
+        on_progress: F,
+    ) -> NativeResult<TransferResult>
+    where
+        F: Fn(TransferProgress) + Send + Sync + 'static,
+    {
         let transfer_id = format!("xfer_{}", Uuid::new_v4().simple());
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active_transfers
@@ -183,7 +252,17 @@ impl HttpManager {
             .insert(transfer_id.clone(), cancel_tx);
 
         let result = self
-            .download_inner(&transfer_id, url, dest, headers, cancel_rx, on_progress)
+            .download_inner(
+                DownloadRequest {
+                    transfer_id: &transfer_id,
+                    url,
+                    dest,
+                    headers,
+                    validator,
+                },
+                cancel_rx,
+                on_progress,
+            )
             .await;
 
         self.active_transfers.lock().unwrap().remove(&transfer_id);
@@ -192,27 +271,50 @@ impl HttpManager {
 
     async fn download_inner<F>(
         &self,
-        transfer_id: &str,
-        url: String,
-        dest: PathBuf,
-        headers: HashMap<String, String>,
+        req: DownloadRequest<'_>,
         cancel_rx: watch::Receiver<bool>,
         on_progress: F,
     ) -> NativeResult<TransferResult>
     where
         F: Fn(TransferProgress) + Send + Sync + 'static,
     {
+        let transfer_id = req.transfer_id;
+        let dest = req.dest;
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let req_headers = build_headers(&headers)?;
-        let resp = self
-            .client
-            .get(&url)
-            .headers(req_headers)
-            .send()
-            .await
-            .map_err(|e| NativeError::Network(e.to_string()))?;
+        let mut req_headers = build_headers(&req.headers)?;
+        let mut current_url = parse_http_url(&req.url)?;
+        let resp = {
+            let mut hops = 0usize;
+            loop {
+                if let Some(check) = &req.validator {
+                    check(&current_url)?;
+                }
+                let resp = self
+                    .client
+                    .get(current_url.clone())
+                    .headers(req_headers.clone())
+                    .send()
+                    .await
+                    .map_err(|e| NativeError::Network(e.to_string()))?;
+                if is_redirect_status(resp.status())
+                    && let Some(loc) = resp.headers().get(LOCATION).and_then(|v| v.to_str().ok())
+                {
+                    if hops >= MAX_REDIRECTS {
+                        return Err(NativeError::Network("too many HTTP redirects".into()));
+                    }
+                    let next_url = resolve_redirect_url(&current_url, loc)?;
+                    if next_url.origin() != current_url.origin() {
+                        strip_sensitive_headers(&mut req_headers);
+                    }
+                    current_url = next_url;
+                    hops += 1;
+                    continue;
+                }
+                break resp;
+            }
+        };
 
         let status = resp.status().as_u16();
         let total = resp.content_length();
@@ -315,6 +417,7 @@ impl HttpManager {
     where
         F: Fn(TransferProgress) + Send + Sync + 'static,
     {
+        let _ = parse_http_url(&req.url)?;
         let http_method = Method::from_bytes(req.method.trim().to_uppercase().as_bytes())
             .map_err(|e| NativeError::InvalidParam(format!("invalid HTTP method: {e}")))?;
         let file = tokio::fs::File::open(&req.source).await?;
@@ -407,12 +510,62 @@ impl HttpManager {
     }
 }
 
+struct DownloadRequest<'a> {
+    transfer_id: &'a str,
+    url: String,
+    dest: PathBuf,
+    headers: HashMap<String, String>,
+    validator: Option<UrlValidator>,
+}
+
 struct UploadRequest<'a> {
     transfer_id: &'a str,
     url: String,
     method: String,
     source: PathBuf,
     headers: HashMap<String, String>,
+}
+
+fn parse_http_url(raw: &str) -> NativeResult<Url> {
+    let parsed = Url::parse(raw)
+        .map_err(|e| NativeError::InvalidParam(format!("invalid url `{raw}`: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(NativeError::ScopeDenied {
+            action: "net.http".into(),
+            target: parsed.to_string(),
+        });
+    }
+    Ok(parsed)
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn resolve_redirect_url(current: &Url, location: &str) -> NativeResult<Url> {
+    let next = current
+        .join(location)
+        .map_err(|e| NativeError::Network(format!("invalid redirect location `{location}`: {e}")))?;
+    if !matches!(next.scheme(), "http" | "https") {
+        return Err(NativeError::ScopeDenied {
+            action: "net.http".into(),
+            target: next.to_string(),
+        });
+    }
+    Ok(next)
+}
+
+fn strip_sensitive_headers(headers: &mut HeaderMap) {
+    headers.remove(AUTHORIZATION);
+    headers.remove(COOKIE);
+    headers.remove(PROXY_AUTHORIZATION);
 }
 
 fn build_headers(map: &HashMap<String, String>) -> NativeResult<HeaderMap> {
@@ -425,4 +578,64 @@ fn build_headers(map: &HashMap<String, String>) -> NativeResult<HeaderMap> {
         headers.insert(name, val);
     }
     Ok(headers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::response::Redirect;
+    use axum::routing::get;
+
+    #[tokio::test]
+    async fn redirect_hop_revalidates_url_scope() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let secret_url = format!("http://{addr}/secret");
+        let secret_clone = secret_url.clone();
+        let app = Router::new()
+            .route(
+                "/start",
+                get(move || async move { Redirect::temporary(&secret_clone) }),
+            )
+            .route("/secret", get(|| async { "TOP-SECRET" }));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = HttpManager::new();
+        let allowed_prefix = format!("http://{addr}/start");
+        let validator: UrlValidator = Arc::new(move |u: &Url| {
+            if u.as_str() == allowed_prefix {
+                Ok(())
+            } else {
+                Err(NativeError::ScopeDenied {
+                    action: "net.http.request".into(),
+                    target: u.to_string(),
+                })
+            }
+        });
+
+        let res = http
+            .request_checked(
+                HttpRequestOptions {
+                    url: format!("http://{addr}/start"),
+                    method: "GET".into(),
+                    headers: HashMap::new(),
+                    body: None,
+                    body_base64: None,
+                    timeout_ms: 5_000,
+                    binary: false,
+                },
+                Some(validator),
+            )
+            .await;
+
+        assert!(
+            matches!(res, Err(NativeError::ScopeDenied { .. })),
+            "redirect to out-of-scope URL must be blocked, got: {res:?}"
+        );
+
+        server.abort();
+    }
 }

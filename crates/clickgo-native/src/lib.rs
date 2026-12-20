@@ -328,10 +328,37 @@ fn filter_internal_cli_args<I: IntoIterator<Item = String>>(args: I) -> Vec<Stri
     out
 }
 
+/// Locate a bundled `web/` directory adjacent to the executable (installed packaged app layout).
+/// Returns `Some(dir)` when the binary is part of a packaged desktop app, or `None` when running
+/// as the standalone universal shell / dev runner.
+pub fn find_bundled_web_root() -> Option<PathBuf> {
+    let raw_exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
+    let dir = exe.parent()?;
+    let mut candidates = vec![
+        dir.join("web"),
+        dir.join("app"),
+        dir.join("resources").join("web"),
+        dir.join("..").join("Resources").join("web"),
+    ];
+    if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
+        candidates.push(dir.join("..").join("share").join(stem).join("web"));
+        candidates.push(dir.join("..").join("lib").join(stem).join("web"));
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.join("manifest.json").exists())
+}
+
 /// Resolve the web/app bundle directory for installed apps and the universal prebuilt shell.
-/// Priority: `--app-dir <path>` -> adjacent installed layouts (`web/`, `app/`, `resources/web/`,
-/// macOS `../Resources/web/`, Linux `../share/<name>/web/`) -> `<cwd>/web` -> `<cwd>`.
+/// For packaged apps with an adjacent bundled `web/manifest.json`, the bundled directory always
+/// takes precedence so external `--app-dir` arguments cannot hijack an installed app.
+/// For the standalone universal shell (`clickgo --run` / dev), honors `--app-dir <path>` -> `<cwd>/web` -> `<cwd>`.
 pub fn resolve_default_web_root() -> PathBuf {
+    if let Some(bundled) = find_bundled_web_root() {
+        return bundled;
+    }
+
     let args: Vec<String> = std::env::args().collect();
     for (idx, arg) in args.iter().enumerate() {
         if arg == "--app-dir"
@@ -341,27 +368,6 @@ pub fn resolve_default_web_root() -> PathBuf {
         }
         if let Some(val) = arg.strip_prefix("--app-dir=") {
             return PathBuf::from(val);
-        }
-    }
-
-    if let Ok(raw_exe) = std::env::current_exe() {
-        let exe = std::fs::canonicalize(&raw_exe).unwrap_or(raw_exe);
-        if let Some(dir) = exe.parent() {
-            let mut candidates = vec![
-                dir.join("web"),
-                dir.join("app"),
-                dir.join("resources").join("web"),
-                dir.join("..").join("Resources").join("web"),
-            ];
-            if let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) {
-                candidates.push(dir.join("..").join("share").join(stem).join("web"));
-                candidates.push(dir.join("..").join("lib").join(stem).join("web"));
-            }
-            for candidate in candidates {
-                if candidate.join("manifest.json").exists() {
-                    return candidate;
-                }
-            }
         }
     }
 

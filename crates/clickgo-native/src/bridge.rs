@@ -9,7 +9,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use clickgo_native_core::error::{ErrorPayload, NativeError, NativeResult};
 use clickgo_native_core::fs::{self, HashAlgorithm};
 use clickgo_native_core::manifest::TrayMenuItemConfig;
-use clickgo_native_core::net::http::HttpRequestOptions;
+use clickgo_native_core::net::http::{HttpRequestOptions, UrlValidator};
 use clickgo_native_core::permission::PermissionRule;
 use clickgo_native_core::session::{AuthGuard, HandleKind};
 use clickgo_native_core::watch::WatchOptions;
@@ -1115,7 +1115,17 @@ async fn dispatch(
         "net.http.request" => {
             let opts: HttpRequestOptions = parse_payload(req.payload)?;
             auth.check_url("net.http.request", &opts.url)?;
-            let res = host.services.http.request(opts).await?;
+            let auth_hop = auth.clone();
+            let validator: UrlValidator = Arc::new(move |url| {
+                auth_hop
+                    .check_url("net.http.request", url.as_str())
+                    .map(|_| ())
+            });
+            let res = host
+                .services
+                .http
+                .request_checked(opts, Some(validator))
+                .await?;
             Ok(serde_json::to_value(res).unwrap())
         }
         "net.http.download" => {
@@ -1129,12 +1139,18 @@ async fn dispatch(
             let p: P = parse_payload(req.payload)?;
             auth.check_url("net.http.transfer", &p.url)?;
             let safe_dest = auth.check_path("fs.write", &p.dest)?;
+            let auth_hop = auth.clone();
+            let validator: UrlValidator = Arc::new(move |url| {
+                auth_hop
+                    .check_url("net.http.transfer", url.as_str())
+                    .map(|_| ())
+            });
             let host_cb = host.clone();
             let task_id = auth.task_id.clone();
             let res = host
                 .services
                 .http
-                .download_file(p.url, safe_dest, p.headers, move |prog| {
+                .download_file_checked(p.url, safe_dest, p.headers, Some(validator), move |prog| {
                     host_cb.emit_to_task(
                         &task_id,
                         "net.http.progress",
@@ -1180,7 +1196,13 @@ async fn dispatch(
                 headers: HashMap<String, String>,
             }
             let p: P = parse_payload(req.payload)?;
-            auth.check_url("net.ws", &p.url)?;
+            let parsed_ws = auth.check_url("net.ws", &p.url)?;
+            if !matches!(parsed_ws.scheme(), "ws" | "wss") {
+                return Err(NativeError::ScopeDenied {
+                    action: "net.ws".into(),
+                    target: parsed_ws.to_string(),
+                });
+            }
             let host_cb = host.clone();
             let task_id = auth.task_id.clone();
             let handle_id = host
