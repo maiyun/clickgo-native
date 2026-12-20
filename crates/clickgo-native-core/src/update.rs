@@ -62,6 +62,7 @@ pub struct CgaUpdateFeed {
 /// Expected JSON update feed returned by `manifest.update.endpoint`.
 /// Supports:
 /// - Multi-platform `platforms["win-x64" | "win-arm64" | "mac-arm64" | "mac-x64" | "linux-x64" | "linux-arm64"]`
+/// - Linux format-specific keys (`linux-{arch}-deb`, `linux-{arch}-appimage`) matched to the running install type
 /// - Single-platform top-level `url` + `sha256`
 /// - Optional `.cga` hot-update block (`cga`)
 #[derive(Debug, Clone, Deserialize)]
@@ -711,6 +712,72 @@ fn activate_hot_cga(
     Ok(dest_cga)
 }
 
+/// Detect the Linux packaging flavor of the currently running process so updates stay
+/// within the same installation ecosystem (`.deb` upgrades `.deb`; `.AppImage` upgrades `.AppImage`).
+pub fn current_linux_package_kind() -> Option<&'static str> {
+    if std::env::consts::OS != "linux" {
+        return None;
+    }
+    let appimage_env = std::env::var("APPIMAGE").ok();
+    let exe_path = std::env::current_exe().ok();
+    detect_linux_package_kind(appimage_env.as_deref(), exe_path.as_deref())
+}
+
+fn detect_linux_package_kind(appimage_env: Option<&str>, exe_path: Option<&Path>) -> Option<&'static str> {
+    if appimage_env.is_some_and(|v| !v.trim().is_empty()) {
+        return Some("appimage");
+    }
+    if exe_path.is_some_and(|p| p.starts_with("/usr/")) {
+        return Some("deb");
+    }
+    None
+}
+
+/// Ordered `platforms` keys to probe in `latest.json` (format-specific key first on Linux,
+/// falling back to the generic `{platform}-{arch}` key for backwards compatibility).
+pub fn platform_lookup_keys(platform: &str, arch: &str, linux_kind: Option<&str>) -> Vec<String> {
+    let base = format!("{platform}-{arch}");
+    if platform == "linux"
+        && let Some(kind) = linux_kind
+    {
+        return vec![format!("linux-{arch}-{kind}"), base];
+    }
+    vec![base]
+}
+
+/// Atomically replace a running Linux `.AppImage` file in place with a freshly verified update,
+/// avoiding AppImageLauncher creating duplicate desktop entries from a temporary downloads path.
+pub fn try_replace_appimage(downloaded: &Path, target_appimage: &Path) -> Result<(), std::io::Error> {
+    if !target_appimage.is_absolute() || !target_appimage.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target AppImage path must be an existing absolute file",
+        ));
+    }
+    let parent = target_appimage.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target AppImage has no parent directory")
+    })?;
+    let file_name = target_appimage
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("app.AppImage");
+    let temp_sibling = parent.join(format!(".{file_name}.update.{}.tmp", uuid::Uuid::new_v4().simple()));
+    std::fs::copy(downloaded, &temp_sibling)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = std::fs::set_permissions(&temp_sibling, std::fs::Permissions::from_mode(0o755)) {
+            let _ = std::fs::remove_file(&temp_sibling);
+            return Err(err);
+        }
+    }
+    if let Err(err) = std::fs::rename(&temp_sibling, target_appimage) {
+        let _ = std::fs::remove_file(&temp_sibling);
+        return Err(err);
+    }
+    Ok(())
+}
+
 fn select_pending_update(
     feed: &UpdateFeed,
     current_app_ver: &str,
@@ -718,15 +785,36 @@ fn select_pending_update(
     allow_dev: bool,
 ) -> Result<Option<PendingUpdate>, ()> {
     let (platform, arch) = current_platform_arch();
-    let platform_key = format!("{platform}-{arch}");
+    let linux_kind = current_linux_package_kind();
+    select_pending_update_for(
+        feed,
+        current_app_ver,
+        current_cga_ver,
+        allow_dev,
+        platform,
+        arch,
+        linux_kind,
+    )
+}
+
+fn select_pending_update_for(
+    feed: &UpdateFeed,
+    current_app_ver: &str,
+    current_cga_ver: &str,
+    allow_dev: bool,
+    platform: &str,
+    arch: &str,
+    linux_kind: Option<&str>,
+) -> Result<Option<PendingUpdate>, ()> {
+    let lookup_keys = platform_lookup_keys(platform, arch, linux_kind);
 
     // 1. Prefer full desktop app update if a newer version is available for this platform.
     if let Some(app_ver) = feed.version.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && is_newer_version(current_app_ver, app_ver)
     {
-        let artifact = feed
-            .platforms
-            .get(&platform_key)
+        let artifact = lookup_keys
+            .iter()
+            .find_map(|key| feed.platforms.get(key))
             .map(|p| (p.url.as_str(), p.sha256.as_str()))
             .or(match (feed.url.as_deref(), feed.sha256.as_deref()) {
                 (Some(u), Some(s)) => Some((u, s)),
@@ -1111,5 +1199,80 @@ mod tests {
         assert!(extract_safe_installer_ext("https://cdn.example.com/pwn.ps1").is_err());
         assert!(extract_cga_ext("https://cdn.example.com/app.cga").is_ok());
         assert!(extract_cga_ext("https://cdn.example.com/app.exe").is_err());
+    }
+
+    #[test]
+    fn linux_format_detection_and_platform_key_matching() {
+        assert_eq!(
+            detect_linux_package_kind(Some("/home/user/Applications/App.AppImage"), Some(Path::new("/usr/lib/app/app"))),
+            Some("appimage")
+        );
+        assert_eq!(
+            detect_linux_package_kind(None, Some(Path::new("/usr/lib/clickgo-notepad/clickgo-notepad"))),
+            Some("deb")
+        );
+        assert_eq!(
+            detect_linux_package_kind(None, Some(Path::new("/home/user/clickgo-notepad/clickgo-notepad"))),
+            None
+        );
+
+        let sha = "a".repeat(64);
+        let feed: UpdateFeed = serde_json::from_value(serde_json::json!({
+            "version": "4.0.1",
+            "platforms": {
+                "linux-x64": { "url": "https://cdn.example.com/app-4.0.1-linux-x64.AppImage", "sha256": sha },
+                "linux-x64-deb": { "url": "https://cdn.example.com/app_4.0.1_amd64.deb", "sha256": sha },
+                "linux-x64-appimage": { "url": "https://cdn.example.com/app-4.0.1-linux-x64.AppImage", "sha256": sha }
+            }
+        }))
+        .unwrap();
+
+        let deb_pick = select_pending_update_for(&feed, "4.0.0", "4.0.0", false, "linux", "x64", Some("deb"))
+            .unwrap()
+            .unwrap();
+        assert!(deb_pick.url.ends_with(".deb"), "deb install must select linux-x64-deb");
+
+        let appimage_pick =
+            select_pending_update_for(&feed, "4.0.0", "4.0.0", false, "linux", "x64", Some("appimage"))
+                .unwrap()
+                .unwrap();
+        assert!(
+            appimage_pick.url.ends_with(".AppImage"),
+            "AppImage install must select linux-x64-appimage"
+        );
+
+        // Backwards compatibility: legacy feed with only `linux-x64` falls back cleanly.
+        let legacy_feed: UpdateFeed = serde_json::from_value(serde_json::json!({
+            "version": "4.0.1",
+            "platforms": {
+                "linux-x64": { "url": "https://cdn.example.com/app_4.0.1_amd64.deb", "sha256": sha }
+            }
+        }))
+        .unwrap();
+        let fallback_pick =
+            select_pending_update_for(&legacy_feed, "4.0.0", "4.0.0", false, "linux", "x64", Some("deb"))
+                .unwrap()
+                .unwrap();
+        assert!(fallback_pick.url.ends_with(".deb"));
+    }
+
+    #[test]
+    fn appimage_in_place_replacement_overwrites_atomically() {
+        let dir = std::env::temp_dir().join(format!("cg-appimage-upd-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("ClickGoApp.AppImage");
+        let downloaded = dir.join("update-4.0.1_abc.AppImage");
+        std::fs::write(&existing, b"old-appimage-v4.0.0").unwrap();
+        std::fs::write(&downloaded, b"new-appimage-v4.0.1").unwrap();
+
+        try_replace_appimage(&downloaded, &existing).unwrap();
+        assert_eq!(std::fs::read(&existing).unwrap(), b"new-appimage-v4.0.1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&existing).unwrap().permissions().mode() & 0o111;
+            assert_ne!(mode, 0, "replaced AppImage must be executable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

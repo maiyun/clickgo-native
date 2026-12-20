@@ -153,12 +153,16 @@ fn main() {
     "version": "1.1.0",
     "notes": "更新说明",
     "platforms": {
-        "win-x64":     { "url": "https://.../app-1.1.0-win-x64-setup.exe", "sha256": "<64位小写SHA256>" },
-        "win-arm64":   { "url": "https://.../app-1.1.0-win-arm64-setup.exe", "sha256": "<64位小写SHA256>" },
-        "mac-arm64":   { "url": "https://.../app-1.1.0-mac-arm64.dmg", "sha256": "<64位小写SHA256>" },
-        "mac-x64":     { "url": "https://.../app-1.1.0-mac-x64.dmg", "sha256": "<64位小写SHA256>" },
-        "linux-x64":   { "url": "https://.../app_1.1.0_amd64.deb", "sha256": "<64位小写SHA256>" },
-        "linux-arm64": { "url": "https://.../app_1.1.0_arm64.deb", "sha256": "<64位小写SHA256>" }
+        "win-x64":              { "url": "https://.../app-1.1.0-win-x64-setup.exe", "sha256": "<64位小写SHA256>" },
+        "win-arm64":            { "url": "https://.../app-1.1.0-win-arm64-setup.exe", "sha256": "<64位小写SHA256>" },
+        "mac-arm64":            { "url": "https://.../app-1.1.0-mac-arm64.dmg", "sha256": "<64位小写SHA256>" },
+        "mac-x64":              { "url": "https://.../app-1.1.0-mac-x64.dmg", "sha256": "<64位小写SHA256>" },
+        "linux-x64":            { "url": "https://.../app-1.1.0-linux-x64.AppImage", "sha256": "<64位小写SHA256>" },
+        "linux-x64-deb":        { "url": "https://.../app_1.1.0_amd64.deb", "sha256": "<64位小写SHA256>" },
+        "linux-x64-appimage":   { "url": "https://.../app-1.1.0-linux-x64.AppImage", "sha256": "<64位小写SHA256>" },
+        "linux-arm64":          { "url": "https://.../app-1.1.0-linux-arm64.AppImage", "sha256": "<64位小写SHA256>" },
+        "linux-arm64-deb":      { "url": "https://.../app_1.1.0_arm64.deb", "sha256": "<64位小写SHA256>" },
+        "linux-arm64-appimage": { "url": "https://.../app-1.1.0-linux-arm64.AppImage", "sha256": "<64位小写SHA256>" }
     },
     "cga": {
         "version": "1.1.1",
@@ -168,7 +172,7 @@ fn main() {
 }
 ```
 
-- **桌面整包更新（顶层 `version` + `platforms`）**：对比 `manifest.json` 的 `version`。只要顶层 `version` 更高且命中本机安装包，优先走整包更新（校验 SHA-256 后拉起系统安装包并退出）。
+- **桌面整包更新（顶层 `version` + `platforms`）**：对比 `manifest.json` 的 `version`。只要顶层 `version` 更高且命中本机安装包，优先走整包更新（校验 SHA-256 后拉起系统安装包并退出）。Linux 下自动按当前安装形态匹配同格式更新包（`/usr/` 下的 `.deb` 优先取 `linux-{arch}-deb` 原地升级，`APPIMAGE` 优先取 `linux-{arch}-appimage` 并原子覆盖当前 AppImage 文件重启，均支持回退 `linux-{arch}`）。
 - **纯前端 `.cga` 热更新（`cga.version` + `cga.url`）**：仅在顶层整包 `version` 保持不变、只有 `cga.version` 更高时触发。若只想热更 `.cga`，发版时保持顶层 `version` 为当前桌面壳版本、只更新 `cga` 字段即可；宿主校验 SHA-256 后写入用户数据覆盖层并刷新窗口，不修改只读安装目录。
 
 ## 运行仓库示例

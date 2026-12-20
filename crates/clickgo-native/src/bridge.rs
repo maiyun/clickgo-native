@@ -1429,6 +1429,36 @@ async fn dispatch(
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     match action {
                         InstallAction::LaunchInstaller(path) => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(target_appimage) = std::env::var_os("APPIMAGE")
+                                .map(PathBuf::from)
+                                .filter(|p| p.is_absolute() && p.is_file())
+                                && path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+                                && clickgo_native_core::update::try_replace_appimage(&path, &target_appimage).is_ok()
+                            {
+                                let spawn_res = std::process::Command::new(&target_appimage)
+                                    .env_remove("APPIMAGE")
+                                    .env_remove("APPDIR")
+                                    .env_remove("ARGV0")
+                                    .env_remove("OWD")
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .spawn();
+                                if spawn_res.is_ok() {
+                                    let _ = std::fs::remove_file(&path);
+                                    host_install.quit();
+                                    return;
+                                }
+                                let host_fail = host_install.clone();
+                                host_install.services.update.mark_install_failed(move |st| {
+                                    host_fail.emit_event("update.state", &serde_json::to_value(st).unwrap());
+                                });
+                                return;
+                            }
                             let open_res = host_install
                                 .app
                                 .opener()

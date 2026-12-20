@@ -153,12 +153,16 @@ Set `update.enabled: true` and point `update.endpoint` to an HTTPS `latest.json`
     "version": "1.1.0",
     "notes": "Release notes",
     "platforms": {
-        "win-x64":     { "url": "https://.../app-1.1.0-win-x64-setup.exe", "sha256": "<64-hex>" },
-        "win-arm64":   { "url": "https://.../app-1.1.0-win-arm64-setup.exe", "sha256": "<64-hex>" },
-        "mac-arm64":   { "url": "https://.../app-1.1.0-mac-arm64.dmg", "sha256": "<64-hex>" },
-        "mac-x64":     { "url": "https://.../app-1.1.0-mac-x64.dmg", "sha256": "<64-hex>" },
-        "linux-x64":   { "url": "https://.../app_1.1.0_amd64.deb", "sha256": "<64-hex>" },
-        "linux-arm64": { "url": "https://.../app_1.1.0_arm64.deb", "sha256": "<64-hex>" }
+        "win-x64":              { "url": "https://.../app-1.1.0-win-x64-setup.exe", "sha256": "<64-hex>" },
+        "win-arm64":            { "url": "https://.../app-1.1.0-win-arm64-setup.exe", "sha256": "<64-hex>" },
+        "mac-arm64":            { "url": "https://.../app-1.1.0-mac-arm64.dmg", "sha256": "<64-hex>" },
+        "mac-x64":              { "url": "https://.../app-1.1.0-mac-x64.dmg", "sha256": "<64-hex>" },
+        "linux-x64":            { "url": "https://.../app-1.1.0-linux-x64.AppImage", "sha256": "<64-hex>" },
+        "linux-x64-deb":        { "url": "https://.../app_1.1.0_amd64.deb", "sha256": "<64-hex>" },
+        "linux-x64-appimage":   { "url": "https://.../app-1.1.0-linux-x64.AppImage", "sha256": "<64-hex>" },
+        "linux-arm64":          { "url": "https://.../app-1.1.0-linux-arm64.AppImage", "sha256": "<64-hex>" },
+        "linux-arm64-deb":      { "url": "https://.../app_1.1.0_arm64.deb", "sha256": "<64-hex>" },
+        "linux-arm64-appimage": { "url": "https://.../app-1.1.0-linux-arm64.AppImage", "sha256": "<64-hex>" }
     },
     "cga": {
         "version": "1.1.1",
@@ -168,7 +172,7 @@ Set `update.enabled: true` and point `update.endpoint` to an HTTPS `latest.json`
 }
 ```
 
-- **Full desktop package (`version` + `platforms`)**: compared against `manifest.json`'s `version`. Whenever `version` is newer and a matching platform installer exists, `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` takes precedence, verifies SHA-256, and launches the OS installer.
+- **Full desktop package (`version` + `platforms`)**: compared against `manifest.json`'s `version`. Whenever `version` is newer and a matching platform installer exists, `clickgo.native.checkUpdates()` / `downloadUpdate()` / `installUpdate()` takes precedence, verifies SHA-256, and installs/launches the update. On Linux, the host automatically matches the running package format (`linux-{arch}-deb` for `/usr/` `.deb` installs and `linux-{arch}-appimage` with atomic in-place `$APPIMAGE` replacement for AppImage installs, falling back to `linux-{arch}`).
 - **Frontend `.cga` hot update (`cga.version` + `cga.url`)**: only triggered when the top-level desktop `version` stays unchanged and `cga.version` is newer. Keep `version` at the current desktop release and bump only `cga` when publishing a `.cga`-only hot update; the host verifies SHA-256, writes to the user data overlay, and reloads the window without modifying the installation directory.
 
 ## Running the Example
