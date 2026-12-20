@@ -1459,6 +1459,28 @@ async fn dispatch(
                                 });
                                 return;
                             }
+                            #[cfg(target_os = "windows")]
+                            if path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                            {
+                                let spawn_res = std::process::Command::new(&path)
+                                    .args(["/S", "/UPDATED"])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .spawn();
+                                if spawn_res.is_ok() {
+                                    host_install.quit();
+                                    return;
+                                }
+                                let host_fail = host_install.clone();
+                                host_install.services.update.mark_install_failed(move |st| {
+                                    host_fail.emit_event("update.state", &serde_json::to_value(st).unwrap());
+                                });
+                                return;
+                            }
                             let open_res = host_install
                                 .app
                                 .opener()
