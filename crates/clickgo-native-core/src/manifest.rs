@@ -18,17 +18,14 @@ pub struct Manifest {
     /// Semantic version string.
     #[serde(default = "default_version")]
     pub version: String,
-    /// Relative entry document served by the local loopback asset server.
-    /// When the file does not exist under `web_root`, the host serves its built-in minimal splash & boot page.
-    #[serde(default = "default_entry")]
-    pub entry: String,
-    /// Main `.cga` package loaded by the built-in boot page when no custom `index.html` is provided.
+    /// Main `.cga` package loaded by the host-managed splash and boot page.
     #[serde(default = "default_app_cga")]
     pub app: String,
-    /// Optional relative icon path displayed on the built-in splash screen (e.g. `logo.png`).
+    /// Optional relative path to the primary square app icon (window / taskbar / tray).
+    /// Also used as fallback on the built-in splash screen when `window.splashLogo` is unset.
     #[serde(default)]
     pub icon: Option<String>,
-    /// ClickGo web runtime settings used by the built-in boot page.
+    /// ClickGo web runtime settings used by the host-managed boot page.
     #[serde(default)]
     pub clickgo: ClickGoRuntimeConfig,
     /// Main window configuration.
@@ -72,6 +69,9 @@ pub struct WindowConfig {
     pub splash_width: f64,
     #[serde(default = "default_splash_height")]
     pub splash_height: f64,
+    /// Optional relative path to the splash screen logo (e.g. `logo.png`), distinct from the main app icon.
+    #[serde(default)]
+    pub splash_logo: Option<String>,
     #[serde(default = "default_true")]
     pub frame: bool,
     #[serde(default = "default_true")]
@@ -97,6 +97,7 @@ impl Default for WindowConfig {
             min_height: default_min_height(),
             splash_width: default_splash_width(),
             splash_height: default_splash_height(),
+            splash_logo: None,
             frame: true,
             resizable: true,
             show_on_start: true,
@@ -274,10 +275,6 @@ pub fn validate_app_id(app_id: &str) -> NativeResult<()> {
 
 fn default_version() -> String {
     "0.1.0".into()
-}
-
-fn default_entry() -> String {
-    "index.html".into()
 }
 
 fn default_app_cga() -> String {

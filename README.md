@@ -88,7 +88,7 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
 }
 ```
 
-When no custom `index.html` is provided, ClickGo Native renders a built-in frameless splash screen automatically using your app name, icon, and background color, then hands over to your ClickGo `Form`.
+ClickGo Native manages the entry page automatically, rendering a built-in frameless splash screen using your app name, splash logo (`window.splashLogo`, falling back to the main app icon), and background color before handing over to your ClickGo `Form`.
 
 ### 2. Custom Rust Desktop Apps
 

@@ -26,7 +26,11 @@ class DefaultBoot extends clickgo.AbstractBoot {
             });
         }
 
-        let first = true;
+        if (splashBlock) {
+            splashBlock.dataset.cgDriven = '1';
+            splashBlock.style.transitionDuration = '.35s';
+            splashBlock.style.width = '60%';
+        }
         try {
             const taskId = await clickgo.task.run(sysId, bootConfig.app, {
                 'notify': false,
@@ -35,11 +39,8 @@ class DefaultBoot extends clickgo.AbstractBoot {
                     if (!splashBlock) {
                         return;
                     }
-                    if (first) {
-                        first = false;
-                        splashBlock.style.transitionDuration = '.5s';
-                    }
-                    splashBlock.style.width = `${Math.round(per * 100)}%`;
+                    const clamped = Math.max(0, Math.min(1, Number(per) || 0));
+                    splashBlock.style.width = `${60 + Math.round(clamped * 40)}%`;
                 },
                 initProgress: (loaded, total, _type, msg) => {
                     if (splashText) {

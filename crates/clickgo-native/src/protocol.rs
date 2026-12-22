@@ -17,8 +17,7 @@ use serde_json::json;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 
 use crate::bridge::{BridgeRequest, BridgeResponse, RegisteredCommand, invoke_bridge};
-use crate::window::{HostHandle, MAIN_WINDOW_LABEL};
-use tauri::Manager;
+use crate::window::HostHandle;
 
 const DEFAULT_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
@@ -62,8 +61,8 @@ struct AssetServerState {
 }
 
 /// Start a loopback-only (`127.0.0.1:0`) HTTP server providing read-only application assets
-/// behind a per-process random path prefix, a built-in minimal splash/boot page when the app
-/// omits `index.html`, and the authenticated `/__cg_host/invoke` bridge.
+/// behind a per-process random path prefix, the host-managed splash/boot entry page, and the
+/// authenticated `/__cg_host/invoke` bridge.
 pub fn start_local_asset_server(
     web_root: PathBuf,
     app_data_dir: PathBuf,
@@ -101,7 +100,6 @@ pub fn start_local_asset_server(
 
     let router = Router::new()
         .route("/__cg_host/invoke", post(handle_bridge_http))
-        .route("/__cg_host/window/ready", post(handle_window_ready_http))
         .route("/__cg_host/clipboard/read", post(handle_clipboard_read_http))
         .route("/__cg_host/clipboard/write", post(handle_clipboard_write_http))
         .fallback(get(serve_asset_http))
@@ -175,24 +173,6 @@ async fn handle_bridge_http(
 
     let resp = invoke_bridge(host, custom_commands, request).await;
     (StatusCode::OK, Json(resp))
-}
-
-/// Reveal the initially-hidden main window once the WebView has painted its first frame.
-async fn handle_window_ready_http(
-    State(state): State<AssetServerState>,
-    headers: HeaderMap,
-) -> (StatusCode, Json<BridgeResponse>) {
-    if let Err(resp) = verify_bridge_headers(&state, &headers) {
-        return resp;
-    }
-    if let Some((host, _)) = state.bridge_target.get()
-        && let Some(win) = host.app.get_webview_window(MAIN_WINDOW_LABEL)
-        && !win.is_visible().unwrap_or(true)
-    {
-        let _ = win.show();
-        let _ = win.set_focus();
-    }
-    (StatusCode::OK, Json(BridgeResponse::ok(json!(true))))
 }
 
 /// Native clipboard read endpoint backing WebView `navigator.clipboard.readText()` so Windows
@@ -280,21 +260,26 @@ async fn serve_asset_http(
 
     let trimmed = req.uri().path().trim_start_matches('/');
     let prefix_slash = format!("{}/", state.asset_prefix);
-    let entry_rel = state.manifest.entry.trim_start_matches('/');
     let rel = if trimmed == state.asset_prefix {
-        entry_rel
+        ""
     } else if let Some(rest) = trimmed.strip_prefix(&prefix_slash) {
-        if rest.is_empty() { entry_rel } else { rest }
+        rest
     } else {
         return status_response(StatusCode::NOT_FOUND, "Not Found");
     };
+
+    // Always serve the host-managed splash and boot page for the entry document.
+    if rel.is_empty() || rel.eq_ignore_ascii_case("index.html") {
+        let html = render_default_shell_html(&state.web_root, &state.manifest);
+        return bytes_response(html.into_bytes(), "text/html; charset=utf-8");
+    }
 
     // Never expose internal host manifest.json (permissions, update endpoints, etc.) over HTTP.
     if is_manifest_path(rel) {
         return status_response(StatusCode::FORBIDDEN, "Forbidden");
     }
 
-    // Built-in minimal boot script & default icon for apps without a custom index.html.
+    // Host-managed boot script & fallback icon for the built-in splash page.
     if rel == "__cg_default/boot.js" {
         return bytes_response(
             include_bytes!("default_boot.js").to_vec(),
@@ -318,11 +303,6 @@ async fn serve_asset_http(
 
     match read_asset(&state.web_root, &state.mounts, rel).await {
         Ok((bytes, mime)) => bytes_response(bytes, &mime),
-        Err(StatusCode::NOT_FOUND) if rel == entry_rel => {
-            // No custom index.html in web_root: render the host's built-in minimal splash page.
-            let html = render_default_shell_html(&state.web_root, &state.manifest);
-            bytes_response(html.into_bytes(), "text/html; charset=utf-8")
-        }
         Err(StatusCode::FORBIDDEN) => status_response(StatusCode::FORBIDDEN, "Forbidden"),
         Err(_) => status_response(StatusCode::NOT_FOUND, &format!("Not Found: {rel}")),
     }
@@ -337,9 +317,12 @@ fn render_default_shell_html(web_root: &Path, manifest: &Manifest) -> String {
         .filter(|s| !s.is_empty() && !s.contains(['<', '>', ';', '{', '}']))
         .unwrap_or("oklch(.7 .2 43)");
     let icon_src = manifest
-        .icon
+        .window
+        .splash_logo
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| manifest.icon.as_deref().map(str::trim).filter(|s| !s.is_empty()))
         .map(|s| format!("./{}", s.trim_start_matches("./").trim_start_matches('/')))
         .or_else(|| {
             if web_root.join("icon.png").is_file() {
@@ -425,15 +408,13 @@ async fn read_asset(
     rel: &str,
 ) -> Result<(Vec<u8>, String), StatusCode> {
     let target = resolve_mount_or_root(web_root, mounts, rel).ok_or(StatusCode::FORBIDDEN)?;
-    let file_path = if target.is_dir() {
-        target.join("index.html")
-    } else {
-        target
-    };
-    let bytes = tokio::fs::read(&file_path)
+    if target.is_dir() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let bytes = tokio::fs::read(&target)
         .await
         .map_err(|_| StatusCode::NOT_FOUND)?;
-    let mime = mime_guess::from_path(&file_path)
+    let mime = mime_guess::from_path(&target)
         .first_or_octet_stream()
         .essence_str()
         .to_string();

@@ -88,7 +88,7 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
 }
 ```
 
-如果不提供自定义 `index.html`，宿主会自动使用应用名称、图标和背景色展示内置无边框启动页，加载完成后切换到 ClickGo 主窗体。
+入口页由宿主统一托管，自动使用应用名称、启动页 Logo（`window.splashLogo`，未配置时回退到应用主图标）和背景色展示内置无边框启动页，加载完成后切换到 ClickGo 主窗体。
 
 ### 2. 自定义 Rust 桌面应用
 

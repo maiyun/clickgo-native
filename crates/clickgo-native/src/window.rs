@@ -187,9 +187,8 @@ impl HostHandle {
         self.form_ready.store(false, Ordering::SeqCst);
 
         let cfg = &self.manifest.window;
-        let entry = self.manifest.entry.trim_start_matches('/');
-        let use_builtin_splash = !self.web_root.join(entry).exists() && !cfg.frame;
-        let url_str = format!("{}/{}/{entry}", self.asset_origin, self.asset_prefix);
+        let use_builtin_splash = !cfg.frame;
+        let url_str = format!("{}/{}/", self.asset_origin, self.asset_prefix);
         let parsed = url_str
             .parse()
             .map_err(|e| NativeError::InvalidParam(format!("invalid entry url `{url_str}`: {e}")))?;
@@ -223,9 +222,9 @@ impl HostHandle {
                 .decorations(cfg.frame)
                 .resizable(init_resizable)
                 .center()
-                // Start hidden until the first painted frame arrives via `/__cg_host/window/ready`
-                // (with a safety fallback timer) so Windows WebView2 never flashes a blank white screen.
-                .visible(false)
+                // Show immediately with native `background_color` pre-fill so Linux WebKitGTK and
+                // macOS WKWebView never stall hidden-window rAF ticks on cold start.
+                .visible(true)
                 .initialization_script(&init_script);
 
         let bg_str = cfg.background.as_deref().unwrap_or("oklch(.7 .2 43)");
@@ -244,18 +243,6 @@ impl HostHandle {
         let win = builder
             .build()
             .map_err(|e| NativeError::Internal(format!("failed to create window: {e}")))?;
-
-        // Fallback reveal timer in case a custom entry page never fires the first-paint hook.
-        let app_fallback = self.app.clone();
-        tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
-            if let Some(w) = app_fallback.get_webview_window(MAIN_WINDOW_LABEL)
-                && !w.is_visible().unwrap_or(true)
-            {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
-        });
 
         let host_for_events = self.clone();
         let last_maximized = AtomicBool::new(false);
