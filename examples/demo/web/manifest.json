@@ -4,7 +4,7 @@
   "version": "4.0.1",
   "app": "app.cga",
   "clickgo": {
-    "version": "9.0.0"
+    "version": "9.1.1"
   },
   "window": {
     "width": 1160,
