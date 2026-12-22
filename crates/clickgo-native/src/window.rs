@@ -215,16 +215,25 @@ impl HostHandle {
             (cfg.width, cfg.height, cfg.resizable)
         };
 
+        // On Linux, `decorations(false)` calls `gtk_window_set_decorated(FALSE)` which strips
+        // GTK3 CSD shadows under Wayland/Mutter. Build frameless Linux windows initially decorated
+        // and unmapped so we can attach a 0px hidden titlebar before realization (preserving native
+        // CSD drop shadows and resize handles), then show synchronously right after `build()`.
+        #[cfg(target_os = "linux")]
+        let use_linux_csd_shadow = !cfg.frame;
+        #[cfg(not(target_os = "linux"))]
+        let use_linux_csd_shadow = false;
+
         let mut builder =
             WebviewWindowBuilder::new(&self.app, MAIN_WINDOW_LABEL, WebviewUrl::External(parsed))
                 .title(&self.manifest.name)
                 .inner_size(init_w, init_h)
-                .decorations(cfg.frame)
+                .decorations(if use_linux_csd_shadow { true } else { cfg.frame })
                 .resizable(init_resizable)
                 .center()
                 // Show immediately with native `background_color` pre-fill so Linux WebKitGTK and
                 // macOS WKWebView never stall hidden-window rAF ticks on cold start.
-                .visible(true)
+                .visible(!use_linux_csd_shadow)
                 .initialization_script(&init_script);
 
         let bg_str = cfg.background.as_deref().unwrap_or("oklch(.7 .2 43)");
@@ -243,6 +252,13 @@ impl HostHandle {
         let win = builder
             .build()
             .map_err(|e| NativeError::Internal(format!("failed to create window: {e}")))?;
+
+        #[cfg(target_os = "linux")]
+        if use_linux_csd_shadow {
+            apply_linux_frameless_csd_shadow(&win);
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
 
         let host_for_events = self.clone();
         let last_maximized = AtomicBool::new(false);
@@ -519,6 +535,64 @@ fn build_tray_menu(
     builder
         .build()
         .map_err(|e| NativeError::Internal(e.to_string()))
+}
+
+/// Attach a 0px hidden titlebar widget to an unrealized Linux `GtkWindow` so GTK3 enters CSD mode
+/// (drawing native compositor shadows & resize grips on Wayland/Ubuntu) without rendering any OS
+/// titlebar. Zeroes the CSD `decoration` corner radius so square WebKitGTK corners align cleanly
+/// with the native shadow frame. Falls back to `set_decorated(false)` if already realized.
+#[cfg(target_os = "linux")]
+fn apply_linux_frameless_csd_shadow(win: &tauri::WebviewWindow) {
+    use gtk::prelude::*;
+    use std::sync::Once;
+
+    static CSD_CSS_INIT: Once = Once::new();
+
+    let Ok(gtk_win) = win.gtk_window() else {
+        return;
+    };
+    if gtk_win.is_realized() {
+        tracing::warn!(
+            "Linux GtkWindow already realized before CSD setup; falling back to undecorated mode"
+        );
+        gtk_win.set_decorated(false);
+        return;
+    }
+
+    gtk_win.style_context().add_class("cg-frameless-csd");
+    if let Some(screen) = WidgetExt::screen(&gtk_win) {
+        CSD_CSS_INIT.call_once(|| {
+            let provider = gtk::CssProvider::new();
+            let _ = provider.load_from_data(
+                b"window.cg-frameless-csd,
+window.cg-frameless-csd.background,
+window.cg-frameless-csd.csd,
+window.cg-frameless-csd decoration,
+window.cg-frameless-csd.csd decoration {
+    border-radius: 0;
+}
+window.cg-frameless-csd .titlebar {
+    min-height: 0;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    border: none;
+    background: transparent;
+    box-shadow: none;
+}",
+            );
+            gtk::StyleContext::add_provider_for_screen(
+                &screen,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        });
+    }
+
+    let empty_titlebar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    empty_titlebar.set_no_show_all(true);
+    empty_titlebar.hide();
+    gtk_win.set_titlebar(Some(&empty_titlebar));
 }
 
 /// Best-effort conversion of common CSS background color notations (`#hex`, `rgb(...)`, `hsl(...)`,
