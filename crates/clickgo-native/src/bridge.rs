@@ -981,6 +981,10 @@ async fn dispatch(
                 host.services.storage.remove(Some(&auth.app_id), &p.key)?
             ))
         }
+        "storage.keys" => {
+            auth.check("storage.app")?;
+            Ok(json!(host.services.storage.keys(Some(&auth.app_id))?))
+        }
         "secret.isAvailable" => {
             let secret = host.services.secret.clone();
             let available = run_off_tokio(move || secret.is_available()).await?;
