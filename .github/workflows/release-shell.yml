@@ -13,6 +13,10 @@ on:
 permissions:
   contents: write
 
+env:
+  CARGO_NET_RETRY: 5
+  CARGO_HTTP_TIMEOUT: 60
+
 jobs:
   build-shell:
     strategy:
@@ -22,33 +26,24 @@ jobs:
           - os: ubuntu-24.04
             platform: linux
             arch: x64
-            target: x86_64-unknown-linux-gnu
-            ext: tar.gz
+            targets: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             platform: linux
             arch: arm64
-            target: aarch64-unknown-linux-gnu
-            ext: tar.gz
+            targets: aarch64-unknown-linux-gnu
           - os: windows-latest
             platform: win
             arch: x64
-            target: x86_64-pc-windows-msvc
-            ext: zip
+            targets: x86_64-pc-windows-msvc
           - os: windows-11-arm
             platform: win
             arch: arm64
-            target: aarch64-pc-windows-msvc
-            ext: zip
+            targets: aarch64-pc-windows-msvc
+          # Single Apple Silicon runner builds both arm64 and x64 to halve macOS runner queue contention.
           - os: macos-latest
             platform: mac
-            arch: arm64
-            target: aarch64-apple-darwin
-            ext: tar.gz
-          - os: macos-latest
-            platform: mac
-            arch: x64
-            target: x86_64-apple-darwin
-            ext: tar.gz
+            arch: all
+            targets: aarch64-apple-darwin x86_64-apple-darwin
 
     runs-on: ${{ matrix.os }}
     steps:
@@ -71,41 +66,49 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.platform }}-${{ matrix.arch }}
 
-      - name: Build clickgo-native-shell (release)
-        run: cargo build --release --package clickgo-native-shell --target ${{ matrix.target }}
-
-      - name: Package Linux shell archive
+      - name: Build and package Linux shell archive
         if: matrix.platform == 'linux'
         shell: bash
         run: |
+          cargo build --release --package clickgo-native-shell --target ${{ matrix.targets }}
           mkdir -p dist stage
-          cp target/${{ matrix.target }}/release/clickgo-native-shell stage/clickgo-native-shell
+          cp target/${{ matrix.targets }}/release/clickgo-native-shell stage/clickgo-native-shell
           chmod +x stage/clickgo-native-shell
-          tar -czf dist/clickgo-native-shell-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz -C stage clickgo-native-shell
+          tar -czf dist/clickgo-native-shell-linux-${{ matrix.arch }}.tar.gz -C stage clickgo-native-shell
 
-      - name: Package macOS shell archive
+      - name: Build and package macOS shell archives (arm64 + x64)
         if: matrix.platform == 'mac'
         shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
         run: |
-          mkdir -p dist stage
-          cp target/${{ matrix.target }}/release/clickgo-native-shell stage/clickgo-native-shell
-          chmod +x stage/clickgo-native-shell
-          tar -czf dist/clickgo-native-shell-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz -C stage clickgo-native-shell
+          mkdir -p dist
+          for pair in "aarch64-apple-darwin:arm64" "x86_64-apple-darwin:x64"; do
+            target="${pair%%:*}"
+            arch="${pair##*:}"
+            cargo build --release --package clickgo-native-shell --target "${target}"
+            rm -rf stage
+            mkdir -p stage
+            cp "target/${target}/release/clickgo-native-shell" stage/clickgo-native-shell
+            chmod +x stage/clickgo-native-shell
+            tar -czf "dist/clickgo-native-shell-mac-${arch}.tar.gz" -C stage clickgo-native-shell
+          done
 
-      - name: Package Windows shell archive
+      - name: Build and package Windows shell archive
         if: matrix.platform == 'win'
         shell: pwsh
         run: |
+          cargo build --release --package clickgo-native-shell --target ${{ matrix.targets }}
           New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/clickgo-native-shell.exe" "stage/clickgo-native-shell.exe"
-          Compress-Archive -Path "stage/clickgo-native-shell.exe" -DestinationPath "dist/clickgo-native-shell-${{ matrix.platform }}-${{ matrix.arch }}.zip" -Force
+          Copy-Item "target/${{ matrix.targets }}/release/clickgo-native-shell.exe" "stage/clickgo-native-shell.exe"
+          Compress-Archive -Path "stage/clickgo-native-shell.exe" -DestinationPath "dist/clickgo-native-shell-win-${{ matrix.arch }}.zip" -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

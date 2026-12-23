@@ -12,7 +12,6 @@ version = "4.0.10"
 edition = "2024"
 authors = ["hanguoshuai"]
 license = "Apache-2.0"
-homepage = "https://github.com/maiyun/clickgo-native"
 repository = "https://github.com/maiyun/clickgo-native"
 
 [workspace.dependencies]
@@ -53,6 +52,6 @@ tauri-plugin-autostart = "2"
 
 [profile.release]
 opt-level = "s"
-lto = true
+lto = "thin"
 codegen-units = 1
 strip = true
