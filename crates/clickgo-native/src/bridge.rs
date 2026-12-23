@@ -1582,6 +1582,98 @@ async fn dispatch(
                                 });
                                 return;
                             }
+                            #[cfg(target_os = "linux")]
+                            if path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("deb"))
+                            {
+                                // Capture executable path before `dpkg -i` overwrites it and /proc/self/exe
+                                // gains a " (deleted)" suffix.
+                                let relaunch_exe = std::env::current_exe()
+                                    .ok()
+                                    .and_then(|p| clickgo_native_core::update::normalize_linux_exe_path(&p));
+                                let deb_for_install = path.clone();
+                                let outcome = run_off_tokio(move || {
+                                    clickgo_native_core::update::try_install_deb_via_pkexec(&deb_for_install)
+                                })
+                                .await
+                                .unwrap_or(clickgo_native_core::update::DebInstallOutcome::Failed);
+                                match outcome {
+                                    clickgo_native_core::update::DebInstallOutcome::Installed => {
+                                        let _ = std::fs::remove_file(&path);
+                                        if let Some(exe) = relaunch_exe {
+                                            let _ = std::process::Command::new(&exe)
+                                                .stdin(std::process::Stdio::null())
+                                                .stdout(std::process::Stdio::null())
+                                                .stderr(std::process::Stdio::null())
+                                                .spawn();
+                                        }
+                                        host_install.quit();
+                                        return;
+                                    }
+                                    clickgo_native_core::update::DebInstallOutcome::Failed => {
+                                        let host_fail = host_install.clone();
+                                        host_install.services.update.mark_install_failed(move |st| {
+                                            host_fail.emit_event("update.state", &serde_json::to_value(st).unwrap());
+                                        });
+                                        return;
+                                    }
+                                    clickgo_native_core::update::DebInstallOutcome::NotSupported => {
+                                        // Fall through to system opener when pkexec/dpkg is unavailable.
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(target_app) = std::env::current_exe()
+                                .ok()
+                                .and_then(|p| clickgo_native_core::update::detect_macos_app_bundle(&p))
+                                && path
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("dmg") || e.eq_ignore_ascii_case("zip"))
+                            {
+                                let archive_for_install = path.clone();
+                                let app_for_install = target_app.clone();
+                                let outcome = run_off_tokio(move || {
+                                    clickgo_native_core::update::try_install_macos_bundle(
+                                        &archive_for_install,
+                                        &app_for_install,
+                                    )
+                                })
+                                .await
+                                .unwrap_or(clickgo_native_core::update::MacInstallOutcome::Failed);
+                                match outcome {
+                                    clickgo_native_core::update::MacInstallOutcome::Installed(bundle) => {
+                                        let _ = std::fs::remove_file(&path);
+                                        let pid = std::process::id().to_string();
+                                        let _ = std::process::Command::new("/bin/sh")
+                                            .args([
+                                                "-c",
+                                                "while kill -0 \"$1\" 2>/dev/null; do sleep 0.1; done; open \"$2\"",
+                                                "_",
+                                                &pid,
+                                            ])
+                                            .arg(&bundle)
+                                            .stdin(std::process::Stdio::null())
+                                            .stdout(std::process::Stdio::null())
+                                            .stderr(std::process::Stdio::null())
+                                            .spawn();
+                                        host_install.quit();
+                                        return;
+                                    }
+                                    clickgo_native_core::update::MacInstallOutcome::Failed => {
+                                        let host_fail = host_install.clone();
+                                        host_install.services.update.mark_install_failed(move |st| {
+                                            host_fail.emit_event("update.state", &serde_json::to_value(st).unwrap());
+                                        });
+                                        return;
+                                    }
+                                    clickgo_native_core::update::MacInstallOutcome::NotSupported => {
+                                        // Fall through to system opener when not running from a `.app` bundle.
+                                    }
+                                }
+                            }
                             #[cfg(target_os = "windows")]
                             if path
                                 .extension()

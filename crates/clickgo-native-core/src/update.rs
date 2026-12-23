@@ -200,6 +200,16 @@ impl UpdateManager {
         self
     }
 
+    /// Return whether self-update capability should be exposed to the WebView (false when
+    /// disabled in manifest, running as a portable build, or managed by an app store/sandbox).
+    pub fn is_capability_available(&self) -> bool {
+        let guard = self.inner.lock().unwrap();
+        !matches!(
+            guard.public.reason.as_deref(),
+            Some("not-enabled" | "portable" | "store")
+        )
+    }
+
     /// Return the current public update state snapshot.
     pub fn state(&self) -> UpdateState {
         self.inner.lock().unwrap().public.clone()
@@ -778,6 +788,317 @@ pub fn try_replace_appimage(downloaded: &Path, target_appimage: &Path) -> Result
     Ok(())
 }
 
+/// Normalize a Linux `current_exe()` path captured before a package upgrade, stripping any
+/// `" (deleted)"` suffix that `/proc/self/exe` may expose if the binary was already replaced.
+pub fn normalize_linux_exe_path(exe: &Path) -> Option<PathBuf> {
+    let raw = exe.to_string_lossy();
+    let trimmed = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() { Some(path) } else { None }
+}
+
+/// Outcome of attempting a silent elevated `.deb` installation on Linux via `pkexec dpkg -i`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebInstallOutcome {
+    /// Package was installed successfully; caller should relaunch and quit.
+    Installed,
+    /// User cancelled elevation or `dpkg` returned a non-zero exit status; keep app open.
+    Failed,
+    /// System lacks `pkexec` or `dpkg`; caller should fall back to `open_path`.
+    NotSupported,
+}
+
+/// Check whether an executable exists on `PATH` (or at an absolute path).
+#[cfg(target_os = "linux")]
+fn has_executable(name: &str) -> bool {
+    let candidate = Path::new(name);
+    if candidate.is_absolute() {
+        return candidate.is_file();
+    }
+    std::env::var_os("PATH").is_some_and(|paths| {
+        std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    })
+}
+
+/// Install a verified Linux `.deb` package via `pkexec dpkg -i -- <deb>` so the user only sees
+/// the native Polkit password prompt instead of GNOME Software, with no network apt/flathub delay.
+#[cfg(target_os = "linux")]
+pub fn try_install_deb_via_pkexec(deb_path: &Path) -> DebInstallOutcome {
+    let is_deb = deb_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("deb"));
+    if !is_deb || !deb_path.is_file() || !has_executable("pkexec") || !has_executable("dpkg") {
+        return DebInstallOutcome::NotSupported;
+    }
+    match std::process::Command::new("pkexec")
+        .args(["dpkg", "-i", "--"])
+        .arg(deb_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => DebInstallOutcome::Installed,
+        Ok(_) => DebInstallOutcome::Failed,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => DebInstallOutcome::NotSupported,
+        Err(_) => DebInstallOutcome::Failed,
+    }
+}
+
+/// Detect the enclosing macOS `.app` bundle path when running from an installed
+/// `<App>.app/Contents/MacOS/<binary>`, rejecting read-only `/Volumes/` mounts and
+/// Gatekeeper `AppTranslocation` paths where in-place replacement is impossible.
+pub fn detect_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if !bundle.is_absolute()
+        || !bundle
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        return None;
+    }
+    let bundle_str = bundle.to_string_lossy();
+    if bundle.starts_with("/Volumes/") || bundle_str.contains("/AppTranslocation/") {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+/// Locate a single valid `.app` bundle (containing `Contents/Info.plist`) directly inside `dir`.
+pub fn find_app_bundle_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            && path.join("Contents").join("Info.plist").is_file()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Atomically swap `staged_dir` (already located on the same filesystem as `target_dir`) into
+/// `target_dir` using a sibling backup directory, rolling back automatically on error.
+pub fn replace_directory_atomically(staged_dir: &Path, target_dir: &Path) -> Result<(), std::io::Error> {
+    if !staged_dir.is_dir() || !target_dir.is_absolute() || !target_dir.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "staged and target paths must be existing directories",
+        ));
+    }
+    let parent = target_dir.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "target directory has no parent")
+    })?;
+    let name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("app.app");
+    let backup = parent.join(format!(".{name}.backup.{}", uuid::Uuid::new_v4().simple()));
+    std::fs::rename(target_dir, &backup)?;
+    if let Err(err) = std::fs::rename(staged_dir, target_dir) {
+        let _ = std::fs::rename(&backup, target_dir);
+        return Err(err);
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+/// POSIX single-quote escaping for safely embedding literal paths in elevated shell commands.
+pub fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Escape a string for embedding inside an AppleScript double-quoted string literal.
+pub fn escape_applescript_string(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Outcome of attempting an automatic in-place macOS `.app` replacement from `.dmg` or `.zip`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacInstallOutcome {
+    /// Target `.app` bundle was replaced successfully; caller should relaunch it and quit.
+    Installed(PathBuf),
+    /// Extraction, elevation, or replacement failed (or user cancelled password prompt).
+    Failed,
+    /// Archive format or running environment is not eligible for in-place replacement.
+    NotSupported,
+}
+
+/// Extract a verified macOS `.dmg` or `.zip` update and replace `target_app` in place without
+/// opening a Finder window. Uses atomic user-level swap when `target_app`'s parent is writable,
+/// falling back to a single native macOS admin authorization prompt when needed.
+#[cfg(target_os = "macos")]
+pub fn try_install_macos_bundle(archive: &Path, target_app: &Path) -> MacInstallOutcome {
+    let ext = match archive.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("dmg") => "dmg",
+        Some(e) if e.eq_ignore_ascii_case("zip") => "zip",
+        _ => return MacInstallOutcome::NotSupported,
+    };
+    if !archive.is_file() || !target_app.is_absolute() || !target_app.is_dir() {
+        return MacInstallOutcome::NotSupported;
+    }
+    let Some(target_parent) = target_app.parent() else {
+        return MacInstallOutcome::NotSupported;
+    };
+    let stage_root = archive
+        .parent()
+        .unwrap_or_else(|| Path::new("/tmp"))
+        .join(format!("mac-stage-{}", uuid::Uuid::new_v4().simple()));
+    if std::fs::create_dir_all(&stage_root).is_err() {
+        return MacInstallOutcome::Failed;
+    }
+    let staged_app = stage_root.join("App.app");
+
+    let extracted_ok = if ext == "dmg" {
+        let mount_dir = stage_root.join("mnt");
+        if std::fs::create_dir_all(&mount_dir).is_err() {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return MacInstallOutcome::Failed;
+        }
+        let attached = std::process::Command::new("hdiutil")
+            .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+            .arg(&mount_dir)
+            .arg(archive)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        let copied = if attached {
+            find_app_bundle_in_dir(&mount_dir).is_some_and(|src_app| {
+                std::process::Command::new("ditto")
+                    .arg(&src_app)
+                    .arg(&staged_app)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+        } else {
+            false
+        };
+        if attached {
+            let _ = std::process::Command::new("hdiutil")
+                .args(["detach", "-force"])
+                .arg(&mount_dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        copied
+    } else {
+        let extract_dir = stage_root.join("unzip");
+        if std::fs::create_dir_all(&extract_dir).is_err() {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            return MacInstallOutcome::Failed;
+        }
+        let unzipped = std::process::Command::new("ditto")
+            .args(["-x", "-k"])
+            .arg(archive)
+            .arg(&extract_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if unzipped {
+            find_app_bundle_in_dir(&extract_dir).is_some_and(|src_app| {
+                std::fs::rename(&src_app, &staged_app).is_ok()
+            })
+        } else {
+            false
+        }
+    };
+
+    if !extracted_ok || !staged_app.join("Contents").join("Info.plist").is_file() {
+        let _ = std::fs::remove_dir_all(&stage_root);
+        return MacInstallOutcome::Failed;
+    }
+
+    // Best-effort removal of quarantine attribute so Gatekeeper doesn't block self-update.
+    let _ = std::process::Command::new("xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&staged_app)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+
+    let bundle_name = target_app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("App.app");
+    let sibling_new = target_parent.join(format!(".{bundle_name}.new.{}", uuid::Uuid::new_v4().simple()));
+
+    // First try unprivileged copy + atomic swap in target_parent (works for ~/Applications and admin users).
+    let sibling_copied = std::process::Command::new("ditto")
+        .arg(&staged_app)
+        .arg(&sibling_new)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if sibling_copied {
+        let swapped = replace_directory_atomically(&sibling_new, target_app).is_ok();
+        let _ = std::fs::remove_dir_all(&sibling_new);
+        let _ = std::fs::remove_dir_all(&stage_root);
+        return if swapped {
+            MacInstallOutcome::Installed(target_app.to_path_buf())
+        } else {
+            MacInstallOutcome::Failed
+        };
+    }
+    let _ = std::fs::remove_dir_all(&sibling_new);
+
+    // Parent directory requires admin privileges (e.g. non-admin user on /Applications):
+    // prompt once via native macOS administrator authorization dialog.
+    let backup = target_parent.join(format!(".{bundle_name}.backup.{}", uuid::Uuid::new_v4().simple()));
+    let q_staged = shell_single_quote(&staged_app.to_string_lossy());
+    let q_new = shell_single_quote(&sibling_new.to_string_lossy());
+    let q_target = shell_single_quote(&target_app.to_string_lossy());
+    let q_backup = shell_single_quote(&backup.to_string_lossy());
+    let shell_cmd = format!(
+        "set -e; ditto {q_staged} {q_new}; mv {q_target} {q_backup}; \
+         if ! mv {q_new} {q_target}; then mv {q_backup} {q_target}; rm -rf {q_new}; exit 1; fi; \
+         rm -rf {q_backup}"
+    );
+    let script = format!(
+        "do shell script \"{}\" with administrator privileges",
+        escape_applescript_string(&shell_cmd)
+    );
+    let elevated_ok = std::process::Command::new("osascript")
+        .args(["-e", &script])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let _ = std::fs::remove_dir_all(&stage_root);
+    if elevated_ok {
+        MacInstallOutcome::Installed(target_app.to_path_buf())
+    } else {
+        MacInstallOutcome::Failed
+    }
+}
+
 fn select_pending_update(
     feed: &UpdateFeed,
     current_app_ver: &str,
@@ -918,12 +1239,60 @@ fn extract_cga_ext(raw_url: &str) -> Result<String, ()> {
     }
 }
 
+/// Detect whether the running process is distributed/managed by a store or read-only sandbox
+/// (Mac App Store, Linux Flatpak/Snap, Microsoft Store MSIX), where in-app self-updates and
+/// executable hot-patching are forbidden by store policy and blocked by read-only mounts.
+pub fn detect_managed_store_env() -> Option<&'static str> {
+    let exe_path = std::env::current_exe().ok();
+    let mas_sandbox = std::env::var_os("APP_SANDBOX_CONTAINER_ID")
+        .is_some_and(|v| !v.is_empty());
+    let flatpak_env = std::env::var_os("FLATPAK_ID").is_some_and(|v| !v.is_empty());
+    let flatpak_info = Path::new("/.flatpak-info").exists();
+    let snap_env = std::env::var_os("SNAP").is_some_and(|v| !v.is_empty());
+    let mas_receipt = exe_path
+        .as_deref()
+        .and_then(detect_macos_app_bundle)
+        .is_some_and(|bundle| bundle.join("Contents").join("_MASReceipt").join("receipt").is_file());
+    detect_managed_store(
+        std::env::consts::OS,
+        exe_path.as_deref(),
+        mas_sandbox || mas_receipt,
+        flatpak_env || flatpak_info,
+        snap_env,
+    )
+}
+
+fn detect_managed_store(
+    os: &str,
+    exe_path: Option<&Path>,
+    is_mas_or_sandbox: bool,
+    is_flatpak: bool,
+    is_snap: bool,
+) -> Option<&'static str> {
+    match os {
+        "macos" if is_mas_or_sandbox => Some("store"),
+        "linux" if is_flatpak || is_snap => Some("store"),
+        "windows" => {
+            let lower = exe_path.map(|p| p.to_string_lossy().to_ascii_lowercase());
+            if lower.is_some_and(|s| s.contains("\\windowsapps\\") || s.contains("/windowsapps/")) {
+                Some("store")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn compute_disabled_reason(cfg: &UpdateConfig) -> Option<&'static str> {
     if !cfg.enabled {
         return Some("not-enabled");
     }
     if cfg.portable {
         return Some("portable");
+    }
+    if let Some(store_reason) = detect_managed_store_env() {
+        return Some(store_reason);
     }
     if cfg!(debug_assertions) && !cfg.allow_in_dev {
         return Some("development");
@@ -1274,5 +1643,101 @@ mod tests {
             assert_ne!(mode, 0, "replaced AppImage must be executable");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_exe_normalization_strips_deleted_suffix() {
+        assert_eq!(
+            normalize_linux_exe_path(Path::new("/usr/bin/clickgo-notepad (deleted)")),
+            Some(PathBuf::from("/usr/bin/clickgo-notepad"))
+        );
+        assert_eq!(
+            normalize_linux_exe_path(Path::new("/usr/bin/clickgo-notepad")),
+            Some(PathBuf::from("/usr/bin/clickgo-notepad"))
+        );
+        assert_eq!(normalize_linux_exe_path(Path::new("relative/bin")), None);
+    }
+
+    #[test]
+    fn macos_app_bundle_detection_and_atomic_directory_swap() {
+        assert_eq!(
+            detect_macos_app_bundle(Path::new("/Applications/ClickGo Notepad.app/Contents/MacOS/clickgo-notepad")),
+            Some(PathBuf::from("/Applications/ClickGo Notepad.app"))
+        );
+        assert_eq!(detect_macos_app_bundle(Path::new("/usr/local/bin/clickgo-notepad")), None);
+        assert_eq!(
+            detect_macos_app_bundle(Path::new("/Applications/NotAnApp/Contents/MacOS/clickgo-notepad")),
+            None
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new("/Volumes/ClickGo Notepad/ClickGo Notepad.app/Contents/MacOS/clickgo-notepad")),
+            None,
+            "Read-only mounted DMG volume must reject in-place replacement"
+        );
+        assert_eq!(
+            detect_macos_app_bundle(Path::new(
+                "/private/var/folders/ab/cd/T/AppTranslocation/1234/d/ClickGo Notepad.app/Contents/MacOS/clickgo-notepad"
+            )),
+            None,
+            "Gatekeeper AppTranslocation path must reject in-place replacement"
+        );
+
+        let dir = std::env::temp_dir().join(format!("cg-mac-upd-{}", uuid::Uuid::new_v4().simple()));
+        let extract = dir.join("extract");
+        let junk = extract.join("Junk.app");
+        let valid = extract.join("ClickGo Notepad.app");
+        std::fs::create_dir_all(&junk).unwrap();
+        std::fs::create_dir_all(valid.join("Contents")).unwrap();
+        std::fs::write(valid.join("Contents").join("Info.plist"), b"<plist>v2</plist>").unwrap();
+        assert_eq!(find_app_bundle_in_dir(&extract), Some(valid.clone()));
+
+        let target = dir.join("ClickGo Notepad.app");
+        std::fs::create_dir_all(target.join("Contents")).unwrap();
+        std::fs::write(target.join("Contents").join("Info.plist"), b"<plist>v1</plist>").unwrap();
+
+        replace_directory_atomically(&valid, &target).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("Contents").join("Info.plist")).unwrap(),
+            b"<plist>v2</plist>"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".backup."))
+            .collect();
+        assert!(leftovers.is_empty(), "backup directory must be cleaned up after swap");
+
+        assert_eq!(shell_single_quote("/Applications/My 'App'.app"), "'/Applications/My '\\''App'\\''.app'");
+        assert_eq!(escape_applescript_string("a\"b\\c"), "a\\\"b\\\\c");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_and_sandbox_environments_disable_self_update() {
+        assert_eq!(detect_managed_store("macos", None, true, false, false), Some("store"));
+        assert_eq!(detect_managed_store("macos", None, false, false, false), None);
+        assert_eq!(detect_managed_store("linux", None, false, true, false), Some("store"));
+        assert_eq!(detect_managed_store("linux", None, false, false, true), Some("store"));
+        assert_eq!(detect_managed_store("linux", None, false, false, false), None);
+        assert_eq!(
+            detect_managed_store(
+                "windows",
+                Some(Path::new(r"C:\Program Files\WindowsApps\App_1.0\app.exe")),
+                false,
+                false,
+                false,
+            ),
+            Some("store")
+        );
+        assert_eq!(
+            detect_managed_store(
+                "windows",
+                Some(Path::new(r"C:\Program Files\ClickGo Notepad\clickgo-notepad.exe")),
+                false,
+                false,
+                false,
+            ),
+            None
+        );
     }
 }

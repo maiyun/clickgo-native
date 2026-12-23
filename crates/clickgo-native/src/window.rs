@@ -202,12 +202,14 @@ impl HostHandle {
         let platform_json = serde_json::to_string(js_platform_name())
             .map_err(|e| NativeError::Internal(e.to_string()))?;
         let frame_json = if cfg.frame { "true" } else { "false" };
+        let can_update_json = if self.services.update.is_capability_available() { "true" } else { "false" };
         let init_script = include_str!("host_js.js")
             .replace("__CG_BOOT_TOKEN__", &boot_token_json)
             .replace("__CG_ASSET_ORIGIN__", &origin_json)
             .replace("__CG_BRIDGE_SECRET__", &secret_json)
             .replace("__CG_PLATFORM__", &platform_json)
-            .replace("__CG_HAS_FRAME__", frame_json);
+            .replace("__CG_HAS_FRAME__", frame_json)
+            .replace("__CG_CAN_UPDATE__", can_update_json);
 
         let (init_w, init_h, init_resizable) = if use_builtin_splash {
             (cfg.splash_width, cfg.splash_height, false)

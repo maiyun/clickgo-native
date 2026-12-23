@@ -37,6 +37,7 @@
         meta: Object.freeze({
             platform: __CG_PLATFORM__,
             frame: __CG_HAS_FRAME__,
+            update: __CG_CAN_UPDATE__,
         }),
         takeBootToken() {
             const token = bootToken;
