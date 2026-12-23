@@ -364,6 +364,23 @@ impl HostHandle {
         self.resize_window(cfg.width, cfg.height, true).await
     }
 
+    /// Begin native OS window dragging for the main frameless window.
+    pub fn start_window_dragging(&self) -> NativeResult<()> {
+        if let Some(win) = self.app.get_webview_window(MAIN_WINDOW_LABEL) {
+            win.start_dragging()
+                .map_err(|e| NativeError::Internal(e.to_string()))?;
+            #[cfg(target_os = "linux")]
+            {
+                let win_release = win.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    release_linux_webview_pointer(&win_release);
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Close the main WebView window. When `quitOnClose` is false, destroys WebView and keeps Rust alive.
     pub fn close_window(&self) -> NativeResult<()> {
         self.close_allowed.store(true, Ordering::SeqCst);
@@ -697,6 +714,46 @@ fn parse_css_color(raw: &str) -> Option<tauri::window::Color> {
         }
     }
     None
+}
+
+/// On Linux Wayland/GTK3, `gtk_window_begin_move_drag` hands pointer grab to the compositor so
+/// WebKitGTK never receives `GDK_BUTTON_RELEASE`, causing the next click on any button to be
+/// swallowed while WebKit resets its stuck button state. Sending a synthetic off-element
+/// `ButtonRelease` directly to the `WebKitWebView` widget clears that state without interrupting
+/// the active compositor drag.
+#[cfg(target_os = "linux")]
+fn release_linux_webview_pointer(win: &tauri::WebviewWindow) {
+    use gtk::gdk;
+    use gtk::glib::translate::ToGlibPtr;
+    use gtk::prelude::*;
+
+    let _ = win.with_webview(|wv| {
+        let webview = wv.inner();
+        let Some(gdk_win) = webview.window() else {
+            return;
+        };
+        let mut ev = gdk::Event::new(gdk::EventType::ButtonRelease);
+        if let Some(pointer) = gdk_win
+            .display()
+            .default_seat()
+            .and_then(|seat| seat.pointer())
+        {
+            ev.set_device(Some(&pointer));
+        }
+        if let Ok(mut btn) = ev.downcast::<gdk::EventButton>() {
+            {
+                let raw = btn.as_mut();
+                raw.window = gdk_win.to_glib_full();
+                raw.send_event = 1;
+                raw.time = gdk::ffi::GDK_CURRENT_TIME as u32;
+                raw.x = -1.0;
+                raw.y = -1.0;
+                raw.button = 1;
+                raw.state = gdk::ModifierType::BUTTON1_MASK.bits();
+            }
+            webview.event(&btn);
+        }
+    });
 }
 
 #[cfg(test)]

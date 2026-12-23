@@ -102,6 +102,8 @@ pub fn start_local_asset_server(
         .route("/__cg_host/invoke", post(handle_bridge_http))
         .route("/__cg_host/clipboard/read", post(handle_clipboard_read_http))
         .route("/__cg_host/clipboard/write", post(handle_clipboard_write_http))
+        .route("/__cg_host/splash/drag", post(handle_splash_drag_http))
+        .route("/__cg_host/splash/close", post(handle_splash_close_http))
         .fallback(get(serve_asset_http))
         .with_state(state);
 
@@ -245,6 +247,68 @@ async fn handle_clipboard_write_http(
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(BridgeResponse::err(NativeError::Internal(err.to_string()))),
         ),
+    }
+}
+
+/// Host-owned splash drag endpoint that works immediately before ClickGo finishes loading.
+/// Automatically deactivated once the main Form enters (`form_ready == true`).
+async fn handle_splash_drag_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<BridgeResponse>) {
+    if let Err(resp) = verify_bridge_headers(&state, &headers) {
+        return resp;
+    }
+    let Some((host, _)) = state.bridge_target.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(BridgeResponse::err(NativeError::Internal(
+                "host bridge not ready".into(),
+            ))),
+        );
+    };
+    if host.form_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(BridgeResponse::err(NativeError::PermissionDenied(
+                "splash inactive".into(),
+            ))),
+        );
+    }
+    match host.start_window_dragging() {
+        Ok(()) => (StatusCode::OK, Json(BridgeResponse::ok(json!(true)))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(BridgeResponse::err(err))),
+    }
+}
+
+/// Host-owned splash close endpoint that works even if remote ClickGo CDN fails or hangs.
+/// Automatically deactivated once the main Form enters (`form_ready == true`).
+async fn handle_splash_close_http(
+    State(state): State<AssetServerState>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<BridgeResponse>) {
+    if let Err(resp) = verify_bridge_headers(&state, &headers) {
+        return resp;
+    }
+    let Some((host, _)) = state.bridge_target.get() else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(BridgeResponse::err(NativeError::Internal(
+                "host bridge not ready".into(),
+            ))),
+        );
+    };
+    if host.form_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(BridgeResponse::err(NativeError::PermissionDenied(
+                "splash inactive".into(),
+            ))),
+        );
+    }
+    match host.close_window() {
+        Ok(()) => (StatusCode::OK, Json(BridgeResponse::ok(json!(true)))),
+        Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(BridgeResponse::err(err))),
     }
 }
 

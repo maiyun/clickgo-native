@@ -155,6 +155,33 @@
     }
     catch {}
 
+    // Enable dragging and closing the built-in frameless splash screen immediately,
+    // without waiting for remote ClickGo runtime download or module evaluation.
+    const callSplashControl = (action) => {
+        fetch(`${__CG_ASSET_ORIGIN__}/__cg_host/splash/${action}`, {
+            method: 'POST',
+            headers: { 'X-CG-Host-Secret': bridgeSecret },
+        }).catch(() => {});
+    };
+    window.addEventListener('mousedown', (event) => {
+        if (event.button !== 0) {
+            return;
+        }
+        const target = event.target;
+        if (!target || typeof target.closest !== 'function') {
+            return;
+        }
+        if (target.closest('#cg-splash-box') && !target.closest('#cg-splash-close')) {
+            callSplashControl('drag');
+        }
+    });
+    window.addEventListener('click', (event) => {
+        const target = event.target;
+        if (target && typeof target.closest === 'function' && target.closest('#cg-splash-close')) {
+            callSplashControl('close');
+        }
+    });
+
     // Disable default browser context menu outside editable inputs so the app feels native.
     window.addEventListener('contextmenu', (event) => {
         const target = event.target;
