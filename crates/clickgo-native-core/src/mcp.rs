@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::error::{NativeError, NativeResult};
+use crate::net::{constant_time_eq, is_loopback_host};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -235,28 +236,8 @@ async fn handle_mcp_rpc(
     }
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix("[::1]") {
-        return rest.is_empty() || rest.starts_with(':');
-    }
-    let name = trimmed.split(':').next().unwrap_or_default();
-    matches!(name, "127.0.0.1" | "localhost")
-}
-
 fn is_loopback_origin(origin: &str) -> bool {
     url::Url::parse(origin)
         .ok()
         .is_some_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")))
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

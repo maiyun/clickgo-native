@@ -47,7 +47,7 @@ clickgo --native --platform mac --arch arm64 --format dmg,zip
     "version": "1.0.0",
     "app": "app.cga",
     "clickgo": {
-        "version": "10.1.0"
+        "version": "10.3.0"
     },
     "window": {
         "width": 1120,

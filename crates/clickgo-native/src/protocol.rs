@@ -11,6 +11,7 @@ use axum::routing::{get, post};
 use axum::Json;
 use clickgo_native_core::error::{NativeError, NativeResult};
 use clickgo_native_core::manifest::Manifest;
+use clickgo_native_core::net::{constant_time_eq, is_loopback_host};
 use clickgo_native_core::update::resolve_active_hot_cga;
 use serde::Deserialize;
 use serde_json::json;
@@ -28,7 +29,9 @@ pub struct ProtocolMount {
     pub root: PathBuf,
 }
 
-type BridgeTarget = Arc<OnceLock<(HostHandle, Arc<HashMap<String, RegisteredCommand>>)>>;
+type BridgePair = (HostHandle, Arc<HashMap<String, RegisteredCommand>>);
+type BridgeTarget = Arc<OnceLock<BridgePair>>;
+type HttpBridgeResult<T> = Result<T, (StatusCode, Json<BridgeResponse>)>;
 
 #[derive(Clone)]
 pub struct LocalServerHandle {
@@ -124,7 +127,7 @@ pub fn start_local_asset_server(
 fn verify_bridge_headers(
     state: &AssetServerState,
     headers: &HeaderMap,
-) -> Result<(), (StatusCode, Json<BridgeResponse>)> {
+) -> HttpBridgeResult<()> {
     if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
         && !is_loopback_host(host)
     {
@@ -155,24 +158,46 @@ fn verify_bridge_headers(
     Ok(())
 }
 
+fn require_bridge_target<'a>(
+    state: &'a AssetServerState,
+    headers: &HeaderMap,
+) -> HttpBridgeResult<&'a BridgePair> {
+    verify_bridge_headers(state, headers)?;
+    state.bridge_target.get().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(BridgeResponse::err(NativeError::Internal(
+                "host bridge not ready".into(),
+            ))),
+        )
+    })
+}
+
+fn require_splash_host<'a>(
+    state: &'a AssetServerState,
+    headers: &HeaderMap,
+) -> HttpBridgeResult<&'a HostHandle> {
+    let (host, _) = require_bridge_target(state, headers)?;
+    if host.form_ready.load(std::sync::atomic::Ordering::SeqCst) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(BridgeResponse::err(NativeError::PermissionDenied(
+                "splash inactive".into(),
+            ))),
+        ));
+    }
+    Ok(host)
+}
+
 async fn handle_bridge_http(
     State(state): State<AssetServerState>,
     headers: HeaderMap,
     Json(request): Json<BridgeRequest>,
 ) -> (StatusCode, Json<BridgeResponse>) {
-    if let Err(resp) = verify_bridge_headers(&state, &headers) {
-        return resp;
-    }
-
-    let Some((host, custom_commands)) = state.bridge_target.get() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(BridgeResponse::err(NativeError::Internal(
-                "host bridge not ready".into(),
-            ))),
-        );
+    let (host, custom_commands) = match require_bridge_target(&state, &headers) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
     };
-
     let resp = invoke_bridge(host, custom_commands, request).await;
     (StatusCode::OK, Json(resp))
 }
@@ -184,16 +209,9 @@ async fn handle_clipboard_read_http(
     State(state): State<AssetServerState>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<BridgeResponse>) {
-    if let Err(resp) = verify_bridge_headers(&state, &headers) {
-        return resp;
-    }
-    let Some((host, _)) = state.bridge_target.get() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(BridgeResponse::err(NativeError::Internal(
-                "host bridge not ready".into(),
-            ))),
-        );
+    let (host, _) = match require_bridge_target(&state, &headers) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
     };
     let boot = host.services.sessions.boot_token();
     let allowed = host
@@ -221,16 +239,9 @@ async fn handle_clipboard_write_http(
     headers: HeaderMap,
     Json(payload): Json<ClipboardWritePayload>,
 ) -> (StatusCode, Json<BridgeResponse>) {
-    if let Err(resp) = verify_bridge_headers(&state, &headers) {
-        return resp;
-    }
-    let Some((host, _)) = state.bridge_target.get() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(BridgeResponse::err(NativeError::Internal(
-                "host bridge not ready".into(),
-            ))),
-        );
+    let (host, _) = match require_bridge_target(&state, &headers) {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
     };
     let boot = host.services.sessions.boot_token();
     let allowed = host
@@ -256,25 +267,10 @@ async fn handle_splash_drag_http(
     State(state): State<AssetServerState>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<BridgeResponse>) {
-    if let Err(resp) = verify_bridge_headers(&state, &headers) {
-        return resp;
-    }
-    let Some((host, _)) = state.bridge_target.get() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(BridgeResponse::err(NativeError::Internal(
-                "host bridge not ready".into(),
-            ))),
-        );
+    let host = match require_splash_host(&state, &headers) {
+        Ok(h) => h,
+        Err(resp) => return resp,
     };
-    if host.form_ready.load(std::sync::atomic::Ordering::SeqCst) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(BridgeResponse::err(NativeError::PermissionDenied(
-                "splash inactive".into(),
-            ))),
-        );
-    }
     match host.start_window_dragging() {
         Ok(()) => (StatusCode::OK, Json(BridgeResponse::ok(json!(true)))),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(BridgeResponse::err(err))),
@@ -287,25 +283,10 @@ async fn handle_splash_close_http(
     State(state): State<AssetServerState>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<BridgeResponse>) {
-    if let Err(resp) = verify_bridge_headers(&state, &headers) {
-        return resp;
-    }
-    let Some((host, _)) = state.bridge_target.get() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(BridgeResponse::err(NativeError::Internal(
-                "host bridge not ready".into(),
-            ))),
-        );
+    let host = match require_splash_host(&state, &headers) {
+        Ok(h) => h,
+        Err(resp) => return resp,
     };
-    if host.form_ready.load(std::sync::atomic::Ordering::SeqCst) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(BridgeResponse::err(NativeError::PermissionDenied(
-                "splash inactive".into(),
-            ))),
-        );
-    }
     match host.close_window() {
         Ok(()) => (StatusCode::OK, Json(BridgeResponse::ok(json!(true)))),
         Err(err) => (StatusCode::INTERNAL_SERVER_ERROR, Json(BridgeResponse::err(err))),
@@ -435,29 +416,9 @@ fn bytes_response(bytes: Vec<u8>, mime: &str) -> AxumResponse {
     resp
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix("[::1]") {
-        return rest.is_empty() || rest.starts_with(':');
-    }
-    let name = trimmed.split(':').next().unwrap_or_default();
-    matches!(name, "127.0.0.1" | "localhost")
-}
-
 fn is_manifest_path(rel: &str) -> bool {
     let trimmed = rel.trim_start_matches("./").trim_start_matches('/');
     trimmed.eq_ignore_ascii_case("manifest.json")
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 fn status_response(code: StatusCode, text: &str) -> AxumResponse {
