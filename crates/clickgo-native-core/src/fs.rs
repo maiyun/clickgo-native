@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{NativeError, NativeResult};
+use crate::manifest::validate_app_id;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -258,6 +259,49 @@ pub fn hash_file_sync(path: &Path, algo: HashAlgorithm) -> NativeResult<String> 
     }
 }
 
+/// Resolve a ClickGo `/appdata/...` relative path strictly inside `<app_data_dir>/appdata/<app_id>/`.
+/// Rejects path traversal, invalid segments, and symlink escapes outside the app sandbox root.
+pub fn resolve_appdata_path(
+    app_data_dir: &Path,
+    app_id: &str,
+    rel_path: &str,
+    allow_root: bool,
+) -> NativeResult<PathBuf> {
+    validate_app_id(app_id)?;
+    let root = app_data_dir.join("appdata").join(app_id);
+    std::fs::create_dir_all(&root)?;
+    let canon_root = std::fs::canonicalize(&root)?;
+
+    let mut target = canon_root.clone();
+    let mut depth = 0usize;
+    for seg in rel_path.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.contains('\0') || seg.contains(':') {
+            return Err(NativeError::PermissionDenied(format!(
+                "invalid appdata path `{rel_path}`"
+            )));
+        }
+        target.push(seg);
+        depth += 1;
+        if target.exists() {
+            let resolved = std::fs::canonicalize(&target)?;
+            if !resolved.starts_with(&canon_root) {
+                return Err(NativeError::PermissionDenied(format!(
+                    "appdata path escapes sandbox `{rel_path}`"
+                )));
+            }
+        }
+    }
+    if depth == 0 && !allow_root {
+        return Err(NativeError::PermissionDenied(
+            "cannot modify appdata root directly".into(),
+        ));
+    }
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +327,23 @@ mod tests {
         let b3 = hash_file(file.clone(), HashAlgorithm::Blake3).await.unwrap();
         let expected_b3 = blake3::hash(b"hello clickgo!").to_hex().to_string();
         assert_eq!(b3, expected_b3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn appdata_path_sandbox_isolates_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!("cg-appdata-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p = resolve_appdata_path(&dir, "com.example.app", "/history/projects.json", false).unwrap();
+        assert!(p.ends_with(Path::new("appdata").join("com.example.app").join("history").join("projects.json")));
+
+        let root = resolve_appdata_path(&dir, "com.example.app", "/", true).unwrap();
+        assert!(root.ends_with(Path::new("appdata").join("com.example.app")));
+        assert!(resolve_appdata_path(&dir, "com.example.app", "/", false).is_err());
+        assert!(resolve_appdata_path(&dir, "com.example.app", "/../other/secret.json", false).is_err());
+        assert!(resolve_appdata_path(&dir, "com.example.app", "C:/Windows/win.ini", false).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

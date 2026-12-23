@@ -974,6 +974,136 @@ async fn dispatch(
             auth.check("storage.app")?;
             Ok(json!(host.services.storage.keys(Some(&auth.app_id))?))
         }
+
+        // ================
+        // appdata.* (sandboxed per-app private files under <appDataDir>/appdata/<appId>/)
+        // ================
+        "appdata.stat" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, true)?;
+            Ok(serde_json::to_value(fs::stat(safe).await?).unwrap())
+        }
+        "appdata.readText" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, false)?;
+            Ok(json!(fs::read_text(safe).await?))
+        }
+        "appdata.writeText" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                path: String,
+                content: String,
+                #[serde(default = "default_true")]
+                create_parents: bool,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, false)?;
+            fs::write_text(safe, p.content, p.create_parents).await?;
+            Ok(json!(true))
+        }
+        "appdata.readBase64" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, false)?;
+            let bytes = fs::read_bytes(safe).await?;
+            Ok(json!(BASE64.encode(bytes)))
+        }
+        "appdata.writeBase64" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct P {
+                path: String,
+                data_base64: String,
+                #[serde(default = "default_true")]
+                create_parents: bool,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, false)?;
+            let bytes = BASE64
+                .decode(&p.data_base64)
+                .map_err(|e| NativeError::InvalidParam(format!("invalid base64: {e}")))?;
+            fs::write_bytes(safe, bytes, p.create_parents).await?;
+            Ok(json!(true))
+        }
+        "appdata.listDir" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, true)?;
+            Ok(serde_json::to_value(fs::list_dir(safe).await?).unwrap())
+        }
+        "appdata.mkdir" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+                #[serde(default = "default_true")]
+                recursive: bool,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, false)?;
+            fs::mkdir(safe, p.recursive).await?;
+            Ok(json!(true))
+        }
+        "appdata.remove" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                path: String,
+                #[serde(default)]
+                recursive: bool,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.path, false)?;
+            fs::remove(safe, p.recursive).await?;
+            Ok(json!(true))
+        }
+        "appdata.rename" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                from: String,
+                to: String,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe_from = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.from, false)?;
+            let safe_to = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.to, false)?;
+            fs::rename(safe_from, safe_to).await?;
+            Ok(json!(true))
+        }
+        "appdata.copyFile" => {
+            auth.check("storage.app")?;
+            #[derive(Deserialize)]
+            struct P {
+                from: String,
+                to: String,
+            }
+            let p: P = parse_payload(req.payload)?;
+            let safe_from = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.from, false)?;
+            let safe_to = fs::resolve_appdata_path(&host.services.app_data_dir, &auth.app_id, &p.to, false)?;
+            fs::copy_file(safe_from, safe_to).await?;
+            Ok(json!(true))
+        }
         "secret.isAvailable" => {
             let secret = host.services.secret.clone();
             let available = run_off_tokio(move || secret.is_available()).await?;
