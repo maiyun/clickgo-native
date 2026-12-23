@@ -282,7 +282,7 @@ fn default_app_cga() -> String {
 }
 
 fn default_clickgo_version() -> String {
-    "10.0.0".into()
+    "10.1.0".into()
 }
 
 fn default_clickgo_cdn() -> String {
