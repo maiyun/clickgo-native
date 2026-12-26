@@ -65,8 +65,10 @@ try {
             }
         }
 
-        onFormCreated() {
-            document.getElementById('cg-splash-main')?.remove();
+        onFormShowChanged(_taskId, _formId, state) {
+            if (state) {
+                document.getElementById('cg-splash-main')?.remove();
+            }
         }
 
         onError(taskId, formId, error, info) {
