@@ -8,15 +8,15 @@ members = [
 ]
 
 [workspace.package]
-version = "4.0.10"
+version = "4.0.11"
 edition = "2024"
 authors = ["hanguoshuai"]
 license = "Apache-2.0"
 repository = "https://github.com/maiyun/clickgo-native"
 
 [workspace.dependencies]
-clickgo-native-core = { version = "4.0.10", path = "crates/clickgo-native-core" }
-clickgo-native = { version = "4.0.10", path = "crates/clickgo-native" }
+clickgo-native-core = { version = "4.0.11", path = "crates/clickgo-native-core" }
+clickgo-native = { version = "4.0.11", path = "crates/clickgo-native" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
